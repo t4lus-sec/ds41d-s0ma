@@ -305,6 +305,19 @@ struct DraftDraw {
   // s0ma change 29: with DS41_SPARK_GPU_VERIFY=1 q stays on the device (q is then nullptr): the drafter's slot k
   const double *q_device = nullptr;
 };
+// s0ma change 154: a step's draft positions drawn on the device in one queue (DS41_SPARK_DEVICE_CHAIN=1)
+struct DraftStopRule {
+  bool active = false;   // the stop rule runs (DS41_SPARK_STOP_Q > 0 or DS41_SPARK_STOP_LOG)
+  double floor = 0;
+  const std::vector<double> *model = nullptr, *scale = nullptr;
+};
+struct DraftChain {
+  int evaluated = 0, proposed = 0;   // positions whose draw ran; positions proposed (the first `proposed` tokens)
+  int tokens[5] = {};
+  double confidence[5] = {};
+  float head[5] = {};
+  const double *q_device[5] = {};
+};
 struct DraftContext {
   int anchor, maximum_width;
   int64_t committed_inputs;
@@ -342,6 +355,12 @@ public:
   // s0ma change 72: q for a copied draft (suffix drafting): a point mass on `token` at draft position k, on the
   // device for verify_gpu; nullptr = none here (the step then gives the host verifier a one-hot q)
   virtual const double *onehot_q(int, int) { return nullptr; }
+  // s0ma change 154: positions 0..n-1 after `anchor` drawn as draw_gpu draws them, queued at once: each Markov step
+  // reads the previous token on the device, the stop rule runs there, and the host waits once. false = none (the
+  // per-position path then runs).
+  virtual bool draw_chain(int, int, double, double, uint64_t, uint64_t, uint32_t, const DraftStopRule &, DraftChain &) {
+    return false;
+  }
   // the most rows a step of this drafter verifies (copied drafts stay within it: no new verify widths)
   virtual int max_width() const { return 6; }
   // s0ma change 93: one draft for the conversation in live slot `slot` (the drafter's state for it swapped in and

@@ -1,3 +1,4 @@
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -24,6 +25,14 @@ extern "C" size_t ds41_draft_draw_scratch_bytes();
 extern "C" int ds41_draft_draw_gpu(const float *logits, int n, double temperature, uint64_t seed, uint64_t step,
                                    uint32_t slot, uint32_t purpose, double *q, void *scratch, void **result,
                                    cudaStream_t stream);
+// s0ma change 154: the draft chain (draft_draw.cu)
+extern "C" int ds41_draft_draw_gpu_skip(const float *logits, int n, double temperature, uint64_t seed, uint64_t step,
+                                        uint32_t slot, uint32_t purpose, double *q, void *scratch, void **result,
+                                        cudaStream_t stream, const int *skip);
+extern "C" size_t ds41_draft_chain_state_bytes();
+extern "C" int ds41_draft_chain_init(void *state, int anchor, cudaStream_t stream);
+extern "C" int ds41_draft_chain_step(void *state, const void *result, const float *head, int k, int active,
+                                     double floor, double scale, const double *model, int n, cudaStream_t stream);
 extern "C" size_t ds41_verify_draw_scratch_bytes();
 extern "C" size_t ds41_verify_draw_result_bytes();
 extern "C" int ds41_verify_draw_gpu(const float *logits, int n, int count, const double *const *q, const int32_t *d,
@@ -95,6 +104,16 @@ class SparkTarget final : public Forward, public DraftProvider {
   // s0ma GPU draws: q [V] f64 and the kernels' scratch on the device, pinned copies for the host
   double *draw_q_dev_ = nullptr, *draw_q_host_ = nullptr;
   bool q_tail_dirty_[5] = {true, true, true, true, true};   // s0ma change 151
+  // s0ma change 154: the draft chain's state (draft_draw.cu's ChainState), on the device and a pinned copy
+  struct ChainState {
+    int32_t skip, prev, proposed, evaluated, bad, pad;
+    double reach;
+    int32_t tokens[5];
+    float head[5];
+    double confidence[5];
+  };
+  void *chain_dev_ = nullptr;
+  ChainState *chain_host_ = nullptr;
   void *draw_scratch_ = nullptr, *draw_result_host_ = nullptr;
   // s0ma change 29 (DS41_SPARK_GPU_VERIFY=1): q stays on the device, one slot a draft position ([5, V] f64), and the
   // acceptance runs there (verify_draw.cu): p [6, V] f64, its scratch, a pinned copy of the result
@@ -486,6 +505,8 @@ public:
     }
     cudaStreamSynchronize(static_cast<cudaStream_t>(weights_.cuda_stream));
     for (auto e : tev_) if (e) cudaEventDestroy(e);
+    if (chain_dev_) cudaFree(chain_dev_);   // s0ma change 154
+    if (chain_host_) cudaFreeHost(chain_host_);
   }
   float last_confidence() const override { return last_confidence_; }
   int vocab() const override { return target_->vocab(); }
@@ -1242,6 +1263,96 @@ public:
     out.head = last_confidence_;
     out.q = t > 0 && !gpu_verify_on() ? draw_q_host_ : nullptr;
     out.q_device = t > 0 && gpu_verify_on() ? q_dev : nullptr;
+    return true;
+  }
+  // s0ma change 154 (DS41_SPARK_DEVICE_CHAIN=1, with DS41_SPARK_GPU_DRAW=1): positions 0..count-1 drawn as
+  // draw_gpu draws them (the same Markov step, kernels, seeds, slots and purpose), all queued before the host waits:
+  // each Markov step reads the previous token from the chain's state, the stop rule (speculation.cpp's, in fp64) runs
+  // after each draw on the device, and every later kernel of a stopped chain does nothing. One copy back, one sync.
+  // Sampling keeps q on the device (DS41_SPARK_GPU_VERIFY), one slot a position; otherwise false.
+  bool draw_chain(int count, int anchor, double temperature, double top_p, uint64_t seed, uint64_t step,
+                  uint32_t purpose, const DraftStopRule &rule, DraftChain &out) override {
+    static const bool on = [] { const char *v = std::getenv("DS41_SPARK_DEVICE_CHAIN"); return v && v[0] == '1'; }();
+    static const bool draw_on = [] { const char *v = std::getenv("DS41_SPARK_GPU_DRAW"); return v && v[0] == '1'; }();
+    if (!on || !draw_on || top_p != 1.0 || !(temperature >= 0) || count < 1 || count > 5) return false;
+    if (temperature > 0 && !gpu_verify_on()) return false;
+    if (rule.model && !rule.model->empty() && rule.model->size() != 5) return false;
+#ifdef DS41_SPARK_POLICY_V2
+    if (policy2_pending_) return false;
+#endif
+    check();
+    const size_t n = size_t(vocab());
+    if (anchor < 0 || size_t(anchor) >= n) return false;
+    auto stream = static_cast<cudaStream_t>(weights_.cuda_stream);
+    if (!draw_q_dev_) {
+      cuda_checked(cudaMalloc(reinterpret_cast<void **>(&draw_q_dev_), (gpu_verify_on() ? 5 : 1) * n * sizeof(double)));
+      cuda_checked(cudaMalloc(&draw_scratch_, ds41_draft_draw_scratch_bytes()));
+      cuda_checked(cudaMallocHost(reinterpret_cast<void **>(&draw_q_host_), n * sizeof(double)));
+      cuda_checked(cudaMallocHost(&draw_result_host_, 64));
+      std::fill(q_tail_dirty_, q_tail_dirty_ + 5, true);
+      std::memset(draw_q_host_, 0, n * sizeof(double));
+    }
+    if (!chain_dev_) {
+      if (ds41_draft_chain_state_bytes() != sizeof(ChainState)) throw std::logic_error("draft chain state layout");
+      cuda_checked(cudaMalloc(&chain_dev_, sizeof(ChainState)));
+      void *h = nullptr;
+      cuda_checked(cudaMallocHost(&h, sizeof(ChainState)));
+      chain_host_ = static_cast<ChainState *>(h);
+    }
+    const int cut = ds41_spark_vocab_cut();
+    const size_t drawn = cut ? size_t(cut) : n;
+    const double t = temperature > 0 ? std::max(temperature, 1e-5) : 0.0;
+    const bool model = rule.model && rule.model->size() == 5;
+    auto *state = static_cast<char *>(chain_dev_);
+    const int *skip = reinterpret_cast<const int *>(state + offsetof(ChainState, skip));
+    const int32_t *prev = reinterpret_cast<const int32_t *>(state + offsetof(ChainState, prev));
+    if (timing_) { timing_events(); cuda_checked(cudaEventRecord(tev_[2], stream)); }
+    cuda_checked(cudaError_t(ds41_draft_chain_init(chain_dev_, anchor, stream)));
+    for (int k = 0; k < count; ++k) {
+      const int region = gpu_verify_on() ? k : 0;
+      if (cut && q_tail_dirty_[region]) {   // change 151
+        cuda_checked(cudaMemsetAsync(draw_q_dev_ + size_t(region) * n + drawn, 0, (n - drawn) * sizeof(double), stream));
+        q_tail_dirty_[region] = false;
+      }
+      const float *data = nullptr, *confidence = nullptr;
+      checked(ds41_spark_markov_dev(spark_.get(), k, prev, skip, &data, &confidence));
+      void *result = nullptr;
+      double *q_dev = draw_q_dev_ + size_t(region) * n;
+      cuda_checked(cudaError_t(ds41_draft_draw_gpu_skip(data, int(drawn), t, seed, step, uint32_t(k), purpose, q_dev,
+                                                        draw_scratch_, &result, stream, skip)));
+      const double scale = !rule.scale || rule.scale->empty()
+          ? 1.0 : (*rule.scale)[std::min<size_t>(size_t(k), rule.scale->size() - 1)];
+      cuda_checked(cudaError_t(ds41_draft_chain_step(chain_dev_, result, confidence, k, rule.active ? 1 : 0, rule.floor,
+                                                     scale, model ? rule.model->data() : nullptr, int(drawn), stream)));
+    }
+    if (timing_) cuda_checked(cudaEventRecord(tev_[3], stream));
+    cuda_checked(cudaMemcpyAsync(chain_host_, chain_dev_, sizeof(ChainState), cudaMemcpyDeviceToHost, stream));
+    cuda_checked(cudaStreamSynchronize(stream));
+    const ChainState &st = *chain_host_;
+    if (timing_) {
+      float ms = 0;
+      cuda_checked(cudaEventElapsedTime(&ms, tev_[2], tev_[3]));
+      draw_gpu_ms_ += ms; draws_timed_ += uint64_t(std::max(1, int(st.evaluated)));
+      if (forward_timed_) {
+        cuda_checked(cudaEventElapsedTime(&ms, tev_[0], tev_[1]));
+        forward_gpu_ms_ += ms; ++forwards_timed_;
+        forward_timed_ = false;
+      }
+    }
+    if (st.bad) throw std::runtime_error(st.bad == 2 ? "draft logits not finite" : "GPU draft draw found no token");
+    if (st.evaluated < 1 || st.evaluated > count || st.proposed > st.evaluated || st.proposed < st.evaluated - 1)
+      throw std::runtime_error("draft chain state");
+    out = DraftChain{};
+    out.evaluated = st.evaluated;
+    out.proposed = st.proposed;
+    for (int k = 0; k < st.evaluated; ++k) {
+      out.tokens[k] = st.tokens[k];
+      out.confidence[k] = st.confidence[k];
+      out.head[k] = st.head[k];
+      out.q_device[k] = t > 0 ? draw_q_dev_ + size_t(k) * n : nullptr;
+      if (capture_) { capture_conf_[k] = st.head[k]; capture_prev_[k] = k ? st.tokens[k - 1] : anchor; }   // change 70
+    }
+    last_confidence_ = st.head[st.evaluated - 1];
     return true;
   }
   // s0ma change 29: speculative acceptance on the device; false (and the host path) whenever it cannot or the

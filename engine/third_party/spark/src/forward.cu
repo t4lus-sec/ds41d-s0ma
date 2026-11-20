@@ -53,7 +53,11 @@ __global__ void gather_block(const bf16*ring,const bf16*block,bf16*out,int32_t*i
  if(i<B*width*512){int col=(i/512)%width,k=i%512;out[i]=col<count?ring[col*512+k]:block[(col-count)*512+k];}
  if(i<B*width){int col=i%width;idx[i]=col;}}
 __global__ void markov_input(const bf16*hd,const bf16*emb,float*out){DS41_PDL_WAIT();int i=threadIdx.x+blockIdx.x*blockDim.x;if(i<B*(H+256)){int row=i/(H+256),col=i%(H+256);out[i]=__bfloat162float(col<H?hd[row*H+col]:emb[col-H]);}}
-__global__ void add_bias(const float*u,const float*b,float*out,int n=V){DS41_PDL_WAIT();int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)out[i]=__fadd_rn(u[i],b[i]);}
+__global__ void add_bias(const float*u,const float*b,float*out,int n=V,const int*skip=nullptr){DS41_PDL_WAIT();if(skip&&*skip)return;int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)out[i]=__fadd_rn(u[i],b[i]);}
+// s0ma change 154: the Markov step's two uses of the previous token's embedding row, the token read on the device
+// (*prev) and skipped while *skip is set; the same values as ds41_dense_promote and markov_input on the host's row
+__global__ void promote_row(const bf16*emb,const int32_t*prev,float*out,const int*skip){DS41_PDL_WAIT();if(*skip)return;int i=threadIdx.x;if(i<256)out[i]=__bfloat162float(emb[size_t(*prev)*256+i]);}
+__global__ void markov_input_dev(const bf16*hd,const bf16*emb,const int32_t*prev,float*out,const int*skip){DS41_PDL_WAIT();if(*skip)return;const bf16*row=emb+size_t(*prev)*256;int i=threadIdx.x+blockIdx.x*blockDim.x;if(i<B*(H+256)){int r=i/(H+256),col=i%(H+256);out[i]=__bfloat162float(col<H?hd[r*H+col]:row[col-H]);}}
 // s0ma change 151: the logits past the drafted vocabulary, set once
 __global__ void fill_tail(float*out,int from){DS41_PDL_WAIT();int i=from+blockIdx.x*blockDim.x+threadIdx.x;if(i<V)out[i]=-1e30f;}
 __global__ void gather_expert(const bf16*x,const int32_t*ids,const float*w,bf16*out,float*rw,int expert,int count){DS41_PDL_WAIT();int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count*H)return;int selected=i/H,k=i%H,seen=0;for(int s=0;s<B*3;++s)if(ids[s]==expert){if(seen++==selected){out[i]=x[(s/3)*H+k];if(!k)rw[selected]=w[s];break;}}}
@@ -169,6 +173,19 @@ struct ds41_spark{
   else linear("head",promoted.p,U.p,B,V,H);drafted=true;capture=false;
  }
  bool tail_set=false;   // s0ma change 151
+ // s0ma change 154: markov() with the previous token on the device (*prev, in [0, V)) and every kernel of its own a
+ // no-op while *skip is set (the cuBLAS GEMVs run regardless; their outputs then go unused)
+ void markov_dev(int k,const int32_t*prev,const int*skip){if(!drafted||k<0||k>=5||!prev||!skip)throw std::invalid_argument("Markov state/k/token");const auto&e=weight("mtp.2.markov_head.embed.weight");if(e.dtype!=DS41_SPARK_BF16||e.rows!=V||e.cols!=256)throw std::runtime_error("Markov embedding shape/dtype");
+  const auto*emb=(const bf16*)e.data;promote_row<<<1,256,0,stream>>>(emb,prev,markov_x.at<float>(),skip);CK(cudaGetLastError());
+  const int cut=ds41_spark_vocab_cut(),n=cut?cut:V;
+  if(cut){
+   const auto&t=weight("mtp.2.markov_head.head.weight");if(t.rows!=V||t.cols!=256||t.dtype!=DS41_SPARK_F32)throw std::runtime_error("shape mtp.2.markov_head.head");
+   if(!tail_set){fill_tail<<<(V-cut+255)/256,256,0,stream>>>(biased_logits.at<float>(),cut);CK(cudaGetLastError());tail_set=true;}
+   CK(ds41_dense_cublas(blas,markov_x.p,t.data,markov_bias.p,1,cut,256,true,1,stream));
+  }else linear("mtp.2.markov_head.head",markov_x.p,markov_bias.p,1,V,256);
+  add_bias<<<(n+255)/256,256,0,stream>>>(U.at<float>(size_t(k)*V*4),markov_bias.at<float>(),biased_logits.at<float>(),n,skip);CK(cudaGetLastError());
+  markov_input_dev<<<(B*(H+256)+255)/256,256,0,stream>>>(hd.at<bf16>(),emb,prev,confidence_x.at<float>(),skip);CK(cudaGetLastError());linear("mtp.2.confidence_head.proj",confidence_x.p,confidence.p,B,1,H+256);
+ }
  void markov(int k,int previous){if(!drafted||k<0||k>=5||previous<0||previous>=V)throw std::invalid_argument("Markov state/k/token");const auto&e=weight("mtp.2.markov_head.embed.weight");if(e.dtype!=DS41_SPARK_BF16||e.rows!=V||e.cols!=256)throw std::runtime_error("Markov embedding shape/dtype");
   const auto*emb=(const bf16*)e.data+size_t(previous)*256;CK(ds41_dense_promote(emb,markov_x.at<float>(),256,stream));
   // s0ma change 151: with DS41_SPARK_VOCAB_CUT the bias only for ids [0, cut) (the head's first rows), the rest -1e30
@@ -193,6 +210,8 @@ extern "C" int ds41_spark_seed_projected(ds41_spark*s,const void*x,int64_t start
 extern "C" int ds41_spark_ingest(ds41_spark*s,const void*h,int64_t start,int rows){SPARK_TRY{if(!s||!h||rows<1||rows>8||start!=s->committed)throw std::invalid_argument("ingest arguments");for(int i=0;i<rows;++i){s->project((const bf16*)h+size_t(i)*3*H,s->main.p,1);s->ingest(s->main.p,start+i,1);}return 0;}SPARK_CATCH}
 extern "C" int ds41_spark_seed(ds41_spark*s,const void*h,int64_t rows){SPARK_TRY{if(!s||!h)throw std::invalid_argument("seed arguments");s->seed(h,rows);return 0;}SPARK_CATCH}
 extern "C" int ds41_spark_forward(ds41_spark*s,int32_t anchor,const float**u,const void**hd){SPARK_TRY{if(!s||!u||!hd)throw std::invalid_argument("forward arguments");s->forward(anchor);*u=s->U.at<float>();*hd=s->hd.p;return 0;}SPARK_CATCH}
+// s0ma change 154: ds41_spark_markov with the previous token read on the device and a skip flag (spark.h)
+extern "C" int ds41_spark_markov_dev(ds41_spark*s,int k,const int32_t*previous,const int*skip,const float**logits,const float**conf){SPARK_TRY{if(!s||!logits||!conf)throw std::invalid_argument("Markov arguments");s->markov_dev(k,previous,skip);*logits=s->biased_logits.at<float>();*conf=s->confidence.at<float>(k*4);return 0;}SPARK_CATCH}
 extern "C" int ds41_spark_markov(ds41_spark*s,int k,int32_t previous,const float**logits,const float**conf){SPARK_TRY{if(!s||!logits||!conf)throw std::invalid_argument("Markov arguments");s->markov(k,previous);*logits=s->biased_logits.at<float>();*conf=s->confidence.at<float>(k*4);return 0;}SPARK_CATCH}
 extern "C" int ds41_spark_rollback(ds41_spark*s,int64_t committed){SPARK_TRY{if(!s||committed!=s->committed)throw std::invalid_argument("rollback length must match ingested committed prefix");if(s->c.rollback)CK(s->c.rollback(s->c.user,committed,s->c.stream));s->drafted=false;return 0;}SPARK_CATCH}
 extern "C" int ds41_spark_attn_rollback(void*raw,int64_t committed,void*){SPARK_TRY{if(!raw)throw std::invalid_argument("attention state null");auto*s=(ds41::VerifyState*)raw;if(s->pending_width){int64_t rows=committed-s->pending_start;if(rows<0||rows>s->pending_width)throw std::invalid_argument("attention committed prefix");s->finish(int(rows));}else if(s->committed!=committed)throw std::invalid_argument("attention state length mismatch");return 0;}SPARK_CATCH}

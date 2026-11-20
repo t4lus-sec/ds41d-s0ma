@@ -57,7 +57,10 @@ __device__ void range_of(int n, int b, int &lo, int &hi) {
   hi = min(n, lo + chunk);
 }
 
-__global__ void k_argmax(const float *x, int n, Scratch *s) {DS41_PDL_WAIT();
+// s0ma change 154: skip (nullable): a device flag; set, the kernel does nothing (a stopped draft chain's later
+// positions)
+__global__ void k_argmax(const float *x, int n, Scratch *s, const int *skip = nullptr) {DS41_PDL_WAIT();
+  if (skip && *skip) return;
   __shared__ float fv[T];
   __shared__ int fi[T];
   int lo, hi;
@@ -90,7 +93,8 @@ __device__ int global_argmax(const Scratch *s) {   // every block reduces the pa
 }
 
 // e[i] = exp((double(x[i]) - x[b]) / t), written to q when sampling; each block's sum to zpart
-__global__ void k_exp(const float *x, int n, double t, double *q, Scratch *s) {DS41_PDL_WAIT();
+__global__ void k_exp(const float *x, int n, double t, double *q, Scratch *s, const int *skip = nullptr) {DS41_PDL_WAIT();
+  if (skip && *skip) return;
   __shared__ double sh[T];
   __shared__ int top_i;
   if (!threadIdx.x) top_i = global_argmax(s);
@@ -115,7 +119,8 @@ __device__ double total_of(const double *part) {
 }
 
 // q[i] /= z; each block's sum of q to qpart
-__global__ void k_normalize(double *q, int n, Scratch *s) {DS41_PDL_WAIT();
+__global__ void k_normalize(double *q, int n, Scratch *s, const int *skip = nullptr) {DS41_PDL_WAIT();
+  if (skip && *skip) return;
   __shared__ double sh[T];
   __shared__ double z;
   if (!threadIdx.x) z = total_of(s->zpart);
@@ -139,7 +144,8 @@ struct Result {
 
 // one block: the confidence, then the inverse-CDF draw (sampling) or the first maximum (greedy)
 __global__ void k_finish(const double *q, int n, int greedy, uint64_t seed, uint64_t step, uint32_t slot,
-                         uint32_t purpose, Scratch *s, Result *out) {DS41_PDL_WAIT();
+                         uint32_t purpose, Scratch *s, Result *out, const int *skip = nullptr) {DS41_PDL_WAIT();
+  if (skip && *skip) return;
   __shared__ double sub[T + 1];
   __shared__ int block, found, last;
   __shared__ double base, target;
@@ -230,5 +236,74 @@ extern "C" int ds41_draft_draw_gpu(const float *logits, int n, double temperatur
   k_exp<<<G, T, 0, stream>>>(logits, n, greedy ? 1.0 : temperature, greedy ? nullptr : q, s);
   if (!greedy) k_normalize<<<G, T, 0, stream>>>(q, n, s);
   k_finish<<<1, T, 0, stream>>>(q, n, greedy, seed, step, slot, purpose, s, r);
+  return cudaGetLastError();
+}
+
+// s0ma change 154 (DS41_SPARK_DEVICE_CHAIN=1): the draws of a step's draft positions queued at once. The same four
+// kernels, each a no-op while *skip is set; ChainState carries the previous token (the next Markov step reads it on
+// the device), the stop rule's running product and what the host reads back with one copy after the last position.
+extern "C" int ds41_draft_draw_gpu_skip(const float *logits, int n, double temperature, uint64_t seed, uint64_t step,
+                                        uint32_t slot, uint32_t purpose, double *q, void *scratch, void **result,
+                                        cudaStream_t stream, const int *skip) {
+  if (!logits || n < G || !scratch || !result || !(temperature >= 0) || (temperature > 0 && !q) || !skip)
+    return cudaErrorInvalidValue;
+  auto *s = static_cast<Scratch *>(scratch);
+  auto *r = reinterpret_cast<Result *>(static_cast<char *>(scratch) + ((sizeof(Scratch) + 15) / 16) * 16);
+  *result = r;
+  cudaMemsetAsync(&s->bad, 0, sizeof(int), stream);
+  const bool greedy = temperature == 0;
+  k_argmax<<<G, T, 0, stream>>>(logits, n, s, skip);
+  k_exp<<<G, T, 0, stream>>>(logits, n, greedy ? 1.0 : temperature, greedy ? nullptr : q, s, skip);
+  if (!greedy) k_normalize<<<G, T, 0, stream>>>(q, n, s, skip);
+  k_finish<<<1, T, 0, stream>>>(q, n, greedy, seed, step, slot, purpose, s, r, skip);
+  return cudaGetLastError();
+}
+struct ChainState {   // matches ds41e's DraftChainState (spark_bridge.cpp)
+  int32_t skip, prev, proposed, evaluated, bad, pad;
+  double reach;
+  int32_t tokens[5];
+  float head[5];
+  double confidence[5];
+};
+namespace {
+__global__ void k_chain_init(ChainState *st, int anchor) {DS41_PDL_WAIT();
+  st->skip = 0; st->prev = anchor; st->proposed = 0; st->evaluated = 0; st->bad = 0; st->reach = 1.0;
+}
+// position k's result: kept, and the stop rule as the host's (speculation.cpp): estimate = c, or with the model
+// sigmoid(b0 + b1 c + b2 log(max(c, 1e-6)) + b3 r + b4 c r) when r (the confidence head) is finite; stop (the token
+// not proposed, later positions skipped) when reach * estimate < floor * scale; else reach *= estimate.
+__global__ void k_chain_step(ChainState *st, const Result *r, const float *head, int k, int active, double floor,
+                             double scale, int model, double b0, double b1, double b2, double b3, double b4, int n) {
+  DS41_PDL_WAIT();
+  if (st->skip) return;
+  const int token = r->token;
+  const double c = r->confidence;
+  if (token < 0 || token >= n || !isfinite(c)) { st->bad = token == -2 ? 2 : 1; st->skip = 1; return; }
+  const float h = *head;
+  st->confidence[k] = c; st->head[k] = h; st->evaluated = k + 1;
+  if (active) {
+    double estimate = c;
+    if (model && isfinite(h)) {
+      const double z = b0 + b1 * c + b2 * log(fmax(c, 1e-6)) + b3 * h + b4 * c * h;
+      estimate = 1 / (1 + exp(-z));
+    }
+    if (st->reach * estimate < floor * scale) { st->skip = 1; return; }
+    st->reach *= estimate;
+  }
+  st->tokens[k] = token; st->proposed = k + 1; st->prev = token;
+}
+}  // namespace
+extern "C" size_t ds41_draft_chain_state_bytes() { return sizeof(ChainState); }
+extern "C" int ds41_draft_chain_init(void *state, int anchor, cudaStream_t stream) {
+  if (!state) return cudaErrorInvalidValue;
+  k_chain_init<<<1, 1, 0, stream>>>(static_cast<ChainState *>(state), anchor);
+  return cudaGetLastError();
+}
+extern "C" int ds41_draft_chain_step(void *state, const void *result, const float *head, int k, int active,
+                                     double floor, double scale, const double *model, int n, cudaStream_t stream) {
+  if (!state || !result || !head || k < 0 || k > 4) return cudaErrorInvalidValue;
+  k_chain_step<<<1, 1, 0, stream>>>(static_cast<ChainState *>(state), static_cast<const Result *>(result), head, k,
+                                    active, floor, scale, model ? 1 : 0, model ? model[0] : 0, model ? model[1] : 0,
+                                    model ? model[2] : 0, model ? model[3] : 0, model ? model[4] : 0, n);
   return cudaGetLastError();
 }

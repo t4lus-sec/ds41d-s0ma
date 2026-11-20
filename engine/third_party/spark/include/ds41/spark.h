@@ -94,6 +94,11 @@ int ds41_spark_forward(ds41_spark*, int32_t anchor, const float **U, const void 
 /* Markov stage k0..4, previous=anchor or actually sampled preceding draft.
  * Returns U[k]+Markov(previous) F32[V] and raw confidence F32[1] on device. */
 int ds41_spark_markov(ds41_spark*, int k, int32_t previous, const float **logits, const float **confidence);
+/* s0ma change 154: ds41_spark_markov with the previous token read from device memory (*previous, in [0, vocab))
+ * and skip a device flag: while it is set the step's own kernels do nothing (its cuBLAS GEMVs still run, their
+ * outputs unused). For a draft chain queued without host round trips (the bridge's DS41_SPARK_DEVICE_CHAIN). */
+int ds41_spark_markov_dev(ds41_spark *s, int k, const int32_t *previous, const int *skip, const float **logits,
+                          const float **confidence);
 /* Native routed expert primitive for offload adapters. Six views in order
  * w1.weight,w1.scale,w3.weight,w3.scale,w2.weight,w2.scale. x[M,H], route[M],
  * out[M,H]. Separate scratch, so usable inside the experts callback. */

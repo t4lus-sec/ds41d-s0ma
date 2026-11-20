@@ -149,7 +149,28 @@ SpeculativeStep::SpeculativeStep(Forward &target, DraftProvider *draft,
       // the prefix, earlier drafts and q_k before d_k is drawn, so T=1 verification stays exact.
       double reach = 1;
       observed_.draft_forward_ms = observed_.draft_ms;
-      for (int k = 0; k < width - 1; ++k) {
+      // s0ma change 154: every position at once on the device when the drafter can (DS41_SPARK_DEVICE_CHAIN=1): the
+      // same draws, the same stop rule after each, one wait; what the loop below would push, pushed from its result
+      DraftChain chain;
+      const DraftStopRule rule{stop_floor_ > 0 || stop_log_ != nullptr, stop_floor_, stop_model_, stop_scale_};
+      const bool chained = draft->draw_chain(width - 1, inputs_.back(), sampling.temperature, sampling.top_p, rng.seed,
+                                             step, uint32_t(Purpose::Draft), rule, chain);
+      if (chained) {
+        for (int k = 0; k < chain.evaluated; ++k) {
+          if (rule.active) {
+            confidence_.push_back(chain.confidence[k]);
+            head_confidence_.push_back(chain.head[k]);
+          }
+          if (k >= chain.proposed) break;
+          proposals.push_back(chain.tokens[k]);
+          inputs_.push_back(chain.tokens[k]);
+          if (sampling.temperature != 0) {
+            q.emplace_back();
+            qdev.push_back(chain.q_device[k]);
+          }
+        }
+      }
+      for (int k = 0; !chained && k < width - 1; ++k) {
         // s0ma: DS41_SPARK_GPU_DRAW=1 computes q, its maximum and the draw on the device (draft_draw.cu)
         DraftDraw g;
         const bool on_gpu = draft->draw_gpu(k, inputs_.back(), sampling.temperature, sampling.top_p, rng.seed,

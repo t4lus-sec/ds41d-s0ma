@@ -520,6 +520,116 @@ __global__ __launch_bounds__(512,MINB) void decode_splitk(const DeviceExpert* ta
     splitk_body<KC,BITS,PF>(e,job,0,N,K,xs,os,reinterpret_cast<const __nv_bfloat16*>(job.x)+size_t(g)*gx,
                          job.output+size_t(g)*go,partial+size_t(g)*S*ROWS*N,counts+size_t(g)*(N/128),A,red,&last);
 }
+// s0ma change 150 (DS41_EXL3_DENSE_SMEM): decode_splitk with each warp's weight words copied into shared memory by
+// cp.async, ST-1 slices ahead, and decoded from there (dqk_smem) instead of held in registers and exchanged by shuffles
+// (a K5 tile is 40 words: two loads and eight shuffles a lane in decode_splitk, two shared loads here). A CTA is WN
+// warps across a 128-column tile by 4 along K: WN 4 is decode_splitk's CTA; WN 2 or 1 spreads a tile's columns over 2
+// or 4 CTAs, so a launch has more, smaller CTAs for the card's SMs (wo_a: 256 CTAs of 512 threads otherwise). Every warp
+// does what warp (wn, wk) of decode_splitk does: the same rotated inputs, words, weights and MMAs in the same order.
+// A CTA sums its columns' four K partitions as decode_splitk does (0 + w0 + w1 + w2 + w3) into the same partial slot;
+// the last of a tile's S * 4/WN CTAs adds the partials in z order 0..S-1 and rotates, as decode_splitk's last CTA.
+// Bit-identical to decode_splitk. Jobs of 1..4 rows.
+__device__ __forceinline__ void cpa16(void* s,const void* g){
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"::"r"(unsigned(__cvta_generic_to_shared(s))),"l"(g):"memory");
+}
+__device__ __forceinline__ void cpa4(void* s,const void* g){
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;"::"r"(unsigned(__cvta_generic_to_shared(s))),"l"(g):"memory");
+}
+__device__ __forceinline__ void cp_commit(){asm volatile("cp.async.commit_group;":::"memory");}
+template<int N> __device__ __forceinline__ void cp_wait(){asm volatile("cp.async.wait_group %0;"::"n"(N):"memory");}
+template<int KC,int BITS,int WN,int ST>
+__global__ __launch_bounds__(128*WN,WN==4?2:WN==2?3:4) void decode_splitk_smem(const DeviceExpert* table,const GemmJob job,
+        int N,int K,int xs,int os,int gx,int go,float* partial,unsigned* counts) {DS41_PDL_WAIT();
+    constexpr int ROWS=4,TW=8*BITS,SW=2*TW,Q=4/WN,CW=32*WN,WARPS=4*WN;
+    __shared__ __align__(16) half A[ROWS*KC<2048?2048:ROWS*KC];
+    __shared__ __align__(16) float red[4*ROWS*CW];
+    __shared__ __align__(16) uint32_t ring[WARPS][ST][SW];
+    __shared__ int last;
+    const int g=blockIdx.y,S=K/KC,z=blockIdx.z,tile=blockIdx.x/Q,qt=blockIdx.x%Q;
+    if(job.tokens<1||job.tokens>ROWS){asm volatile("trap;");return;}
+    const DeviceExpert e=table[job.expert+g];
+    const uint32_t* B=weights(e,0);
+    const half* su=scales(e,0); const half* sv=su+K;
+    const int warp=threadIdx.x/32,lane=threadIdx.x%32,wnl=warp%WN,wk=warp/WN,wn=qt*WN+wnl;
+    constexpr int SLICES=KC/16,CHUNK=(SLICES+3)/4;
+    const int start=wk*CHUNK,len=min(CHUNK,SLICES-start),slice0=z*SLICES;
+    const bool al16=(reinterpret_cast<uintptr_t>(B)&15)==0;   // the tiles' 32*BITS-byte offsets keep the base's alignment
+    uint32_t (*mine_ring)[SW]=ring[warp];
+    // slice i's two tiles (t = 0, 1: adjacent, SW words) into ring slot i % ST
+    auto issue=[&](int i){
+        const uint32_t* src=B+(size_t(slice0+start+i)*(N/16)+tile*8+wn*2)*TW;
+        uint32_t* dst=mine_ring[i%ST];
+        if(al16){for(int c=lane;c<SW/4;c+=32)cpa16(dst+4*c,src+4*c);}
+        else{for(int c=lane;c<SW;c+=32)cpa4(dst+c,src+c);}
+    };
+    #pragma unroll
+    for(int d=0;d<ST-1;++d){if(d<len)issue(d);cp_commit();}
+    const auto* x=reinterpret_cast<const __nv_bfloat16*>(job.x)+size_t(g)*gx+size_t(z)*KC;
+    for(int idx=warp;idx<job.tokens*(KC/128);idx+=WARPS){
+        int r=idx/(KC/128),c=(idx%(KC/128))*128;
+        rotate_input(x+size_t(r)*xs+c,su+size_t(z)*KC+c,A+r*KC+c,lane);
+    }
+    __syncthreads();
+    const int r=lane/4; const bool active=r<job.tokens;
+    const uint32_t* A2=reinterpret_cast<const uint32_t*>(A);
+    float acc[2][2][4]={};
+    for(int i=0;i<len;++i){
+        if(i+ST-1<len)issue(i+ST-1);   // into the slot slice i-1 used (every lane is past it: the __syncwarp below)
+        cp_commit();
+        cp_wait<ST-1>();               // this lane's copies of slice i have landed
+        __syncwarp();                  // and every other lane's
+        const uint32_t* tw=mine_ring[i%ST];
+        const int col=(start+i)*8+(lane&3);
+        uint32_t a[4]={active?A2[r*(KC/2)+col]:0u,0u,active?A2[r*(KC/2)+col+4]:0u,0u};
+        #pragma unroll
+        for(int t=0;t<2;++t){Pair f0,f1;dqk_smem<BITS>(tw+t*TW,f0,f1,lane);mma(acc[t][0],a,f0);mma(acc[t][1],a,f1);}
+        __syncwarp();
+    }
+    if(active){
+        #pragma unroll
+        for(int t=0;t<2;++t){
+            #pragma unroll
+            for(int f=0;f<2;++f){
+                int c=wnl*32+t*16+f*8+2*(lane&3);
+                red[(wk*ROWS+r)*CW+c]=acc[t][f][0];red[(wk*ROWS+r)*CW+c+1]=acc[t][f][1];
+            }
+        }
+    }
+    __syncthreads();
+    float* part=partial+size_t(g)*S*8*N;   // decode_splitk's layout: [z][8 rows][N]
+    for(int i=threadIdx.x;i<job.tokens*CW;i+=blockDim.x){
+        float sum=0;
+        #pragma unroll
+        for(int w=0;w<4;++w)sum+=red[w*ROWS*CW+i];
+        part[size_t(z)*8*N+size_t(i/CW)*N+tile*128+qt*CW+i%CW]=sum;
+    }
+    __threadfence();
+    __syncthreads();
+    unsigned* cnt=counts+size_t(g)*(N/128)+tile;
+    if(!threadIdx.x) last=atomicAdd(cnt,1u)==unsigned(S*Q-1);
+    __syncthreads();
+    if(!last)return;
+    __threadfence();
+    float* sum_out=reinterpret_cast<float*>(A);   // the inputs are read no more (the __syncthreads above)
+    for(int i=threadIdx.x;i<job.tokens*128;i+=blockDim.x){
+        const size_t at=size_t(i/128)*N+tile*128+i%128;
+        float sum=0;
+        int s=0;
+        for(;s+8<=S;s+=8){
+            float v[8];
+            #pragma unroll
+            for(int j=0;j<8;++j)v[j]=__ldcg(part+size_t(s+j)*8*N+at);
+            #pragma unroll
+            for(int j=0;j<8;++j)sum+=v[j];
+        }
+        for(;s<S;++s)sum+=__ldcg(part+size_t(s)*8*N+at);
+        sum_out[i]=sum;
+    }
+    __syncthreads();
+    for(int rr=warp;rr<job.tokens;rr+=WARPS)
+        rotate_output(sum_out+rr*128,sv+tile*128,job.output+size_t(g)*go+size_t(rr)*os+tile*128,lane);
+    if(!threadIdx.x)*cnt=0u;
+}
 // s0ma change 40: the routed experts' grouped launch split over K the same way (DS41_EXL3_SPLITK=1): job y's expert
 // at its own width (bits[expert], or `uniform`), its own partials and counts. A layer's handful of experts gives
 // gate/up 18 column tiles each: 6 experts filled 108 of 188 SMs.
@@ -737,39 +847,40 @@ cudaError_t grouped_exl3_prefill_bits(const DeviceExpert* t,const GemmJob* j,int
 }
 // s0ma change 34 (N1): a dense tensor (table[job.expert]'s gate views) on one job passed by value. Decode: 1..8 rows
 // (1..4 for k=8192); prefill: 1..256 rows.
-template<int K,int BITS,typename OutT,int PF> cudaError_t launch_one_pf(const DeviceExpert* t,const GemmJob& j,int n,int xs,int os,int groups,int gx,int go,cudaStream_t s){
+template<int K,int BITS,typename OutT,int PF> cudaError_t launch_one_pf(const DeviceExpert* t,const GemmJob& j,int n,int xs,int os,int groups,int gx,int go,cudaStream_t s,int tiles=0){
     constexpr int ROWS=K>5120?4:8;
     constexpr int bytes=(ROWS*K*2<4096?4096:ROWS*K*2)+4*8*128*4;
     if(j.tokens<1||j.tokens>ROWS)return cudaErrorInvalidValue;
     auto err=smem_once<exl3_detail::decode_one<K,BITS,ROWS,OutT,PF>>(bytes);   // s0ma change 127: once a kernel
     if(err!=cudaSuccess)return err;
-    exl3_detail::decode_one<K,BITS,ROWS,OutT,PF><<<dim3(n/128,groups),512,bytes,s>>>(t,j,n,xs,os,gx,go);
+    exl3_detail::decode_one<K,BITS,ROWS,OutT,PF><<<dim3(tiles?tiles:n/128,groups),512,bytes,s>>>(t,j,n,xs,os,gx,go);
     return cudaGetLastError();
 }
-template<int K,int BITS,typename OutT,int PF> cudaError_t launch_one_occ2(const DeviceExpert* t,const GemmJob& j,int n,int xs,int os,int groups,int gx,int go,cudaStream_t s){
+template<int K,int BITS,typename OutT,int PF> cudaError_t launch_one_occ2(const DeviceExpert* t,const GemmJob& j,int n,int xs,int os,int groups,int gx,int go,cudaStream_t s,int tiles=0){
     constexpr int bytes=(4*K*2<4096?4096:4*K*2)+4*4*128*4;   // s0ma change 136: 4 rows, two CTAs an SM
     auto err=smem_once<exl3_detail::decode_one<K,BITS,4,OutT,PF,2>>(bytes);
     if(err!=cudaSuccess)return err;
-    exl3_detail::decode_one<K,BITS,4,OutT,PF,2><<<dim3(n/128,groups),512,bytes,s>>>(t,j,n,xs,os,gx,go);
+    exl3_detail::decode_one<K,BITS,4,OutT,PF,2><<<dim3(tiles?tiles:n/128,groups),512,bytes,s>>>(t,j,n,xs,os,gx,go);
     return cudaGetLastError();
 }
-template<int K,int BITS,typename OutT=__nv_bfloat16> cudaError_t launch_one(const DeviceExpert* t,const GemmJob& j,int n,int xs,int os,int groups,int gx,int go,cudaStream_t s){
+// s0ma change 151: tiles > 0 launches only the first `tiles` column tiles of 128 (n still sets the tensor's layout)
+template<int K,int BITS,typename OutT=__nv_bfloat16> cudaError_t launch_one(const DeviceExpert* t,const GemmJob& j,int n,int xs,int os,int groups,int gx,int go,cudaStream_t s,int tiles=0){
     if constexpr(K==1280||K==5120)   // s0ma change 136: wq_b and the head
         if(occ2_on()&&j.tokens>=1&&j.tokens<=4)
-            return occ2_pf()==4?launch_one_occ2<K,BITS,OutT,4>(t,j,n,xs,os,groups,gx,go,s):launch_one_occ2<K,BITS,OutT,2>(t,j,n,xs,os,groups,gx,go,s);
+            return occ2_pf()==4?launch_one_occ2<K,BITS,OutT,4>(t,j,n,xs,os,groups,gx,go,s,tiles):launch_one_occ2<K,BITS,OutT,2>(t,j,n,xs,os,groups,gx,go,s,tiles);
     if constexpr(K==1280||K==2304||K==4096||K==5120||K==8192)   // the dense tensors' decode widths
-        if(dense_pf_depth()==8)return launch_one_pf<K,BITS,OutT,8>(t,j,n,xs,os,groups,gx,go,s);
-    return launch_one_pf<K,BITS,OutT,4>(t,j,n,xs,os,groups,gx,go,s);
+        if(dense_pf_depth()==8)return launch_one_pf<K,BITS,OutT,8>(t,j,n,xs,os,groups,gx,go,s,tiles);
+    return launch_one_pf<K,BITS,OutT,4>(t,j,n,xs,os,groups,gx,go,s,tiles);
 }
-template<int BITS,typename OutT=__nv_bfloat16> cudaError_t launch_one_k(const DeviceExpert* t,const GemmJob& j,int n,int k,int xs,int os,int groups,int gx,int go,cudaStream_t s){
+template<int BITS,typename OutT=__nv_bfloat16> cudaError_t launch_one_k(const DeviceExpert* t,const GemmJob& j,int n,int k,int xs,int os,int groups,int gx,int go,cudaStream_t s,int tiles=0){
     switch(k){
-        case 128: return launch_one<128,BITS,OutT>(t,j,n,xs,os,groups,gx,go,s);
-        case 256: return launch_one<256,BITS,OutT>(t,j,n,xs,os,groups,gx,go,s);
-        case 1280: return launch_one<1280,BITS,OutT>(t,j,n,xs,os,groups,gx,go,s);
-        case 2304: return launch_one<2304,BITS,OutT>(t,j,n,xs,os,groups,gx,go,s);
-        case 4096: return launch_one<4096,BITS,OutT>(t,j,n,xs,os,groups,gx,go,s);
-        case 5120: return launch_one<5120,BITS,OutT>(t,j,n,xs,os,groups,gx,go,s);
-        case 8192: return launch_one<8192,BITS,OutT>(t,j,n,xs,os,groups,gx,go,s);
+        case 128: return launch_one<128,BITS,OutT>(t,j,n,xs,os,groups,gx,go,s,tiles);
+        case 256: return launch_one<256,BITS,OutT>(t,j,n,xs,os,groups,gx,go,s,tiles);
+        case 1280: return launch_one<1280,BITS,OutT>(t,j,n,xs,os,groups,gx,go,s,tiles);
+        case 2304: return launch_one<2304,BITS,OutT>(t,j,n,xs,os,groups,gx,go,s,tiles);
+        case 4096: return launch_one<4096,BITS,OutT>(t,j,n,xs,os,groups,gx,go,s,tiles);
+        case 5120: return launch_one<5120,BITS,OutT>(t,j,n,xs,os,groups,gx,go,s,tiles);
+        case 8192: return launch_one<8192,BITS,OutT>(t,j,n,xs,os,groups,gx,go,s,tiles);
         default: return cudaErrorNotSupported;
     }
 }
@@ -806,6 +917,39 @@ template<int KC> cudaError_t launch_splitk(const DeviceExpert* t,const GemmJob& 
     }
     return cudaGetLastError();
 }
+// s0ma change 150: DS41_EXL3_DENSE_SMEM ("5": the K5 dense tensors, Sero's wo_a; "45": K4 too; unset or "0": off),
+// DS41_EXL3_DENSE_SMEM_WN (warps across a tile a CTA: 1, 2 (default) or 4) and DS41_EXL3_DENSE_SMEM_ST (slices in
+// flight a warp: 4 or 6 (default)), read once; exl3_dense_smem_config sets them (tests, benches). Split-K launches at
+// KC 1024 of jobs of 1..4 rows take decode_splitk_smem; anything else runs as before.
+struct SmemCfg { int mask = 0, wn = 2, st = 6; bool read = false; };
+SmemCfg& smem_cfg(){
+    static SmemCfg c;
+    if(!c.read){
+        c.read=true;
+        if(const char* v=std::getenv("DS41_EXL3_DENSE_SMEM"))for(const char* p=v;*p;++p)if(*p=='4'||*p=='5')c.mask|=1<<(*p-'0');
+        if(const char* v=std::getenv("DS41_EXL3_DENSE_SMEM_WN")){const int w=std::atoi(v);if(w==1||w==2||w==4)c.wn=w;}
+        if(const char* v=std::getenv("DS41_EXL3_DENSE_SMEM_ST")){const int s=std::atoi(v);if(s==4||s==6)c.st=s;}
+    }
+    return c;
+}
+template<int BITS,int WN,int ST> cudaError_t launch_smem_wnst(const DeviceExpert* t,const GemmJob& j,int n,int k,int xs,int os,
+                                                         int groups,int gx,int go,float* partial,unsigned* counts,cudaStream_t s){
+    const dim3 grid((n/128)*(4/WN),groups,k/1024);
+    exl3_detail::decode_splitk_smem<1024,BITS,WN,ST><<<grid,128*WN,0,s>>>(t,j,n,k,xs,os,gx,go,partial,counts);
+    return cudaGetLastError();
+}
+template<int BITS> cudaError_t launch_smem(const DeviceExpert* t,const GemmJob& j,int n,int k,int xs,int os,int groups,int gx,
+                                           int go,float* partial,unsigned* counts,cudaStream_t s){
+    const SmemCfg& c=smem_cfg();
+    #define DS41_SMEM_CASE(W,S) if(c.wn==W&&c.st==S)return launch_smem_wnst<BITS,W,S>(t,j,n,k,xs,os,groups,gx,go,partial,counts,s);
+    DS41_SMEM_CASE(1,4) DS41_SMEM_CASE(1,6) DS41_SMEM_CASE(2,4) DS41_SMEM_CASE(2,6) DS41_SMEM_CASE(4,4) DS41_SMEM_CASE(4,6)
+    #undef DS41_SMEM_CASE
+    return cudaErrorInvalidValue;
+}
+void exl3_dense_smem_config(int bits_mask,int wn,int stages){
+    SmemCfg& c=smem_cfg();
+    c.mask=bits_mask; if(wn==1||wn==2||wn==4)c.wn=wn; if(stages==4||stages==6)c.st=stages;
+}
 int splitk_chunk(int n,int k,int groups){
     const long tiles=long(groups)*(n/128);
     if(tiles>=120)return 0;
@@ -824,6 +968,9 @@ cudaError_t exl3_dense(const DeviceExpert* t,GemmJob j,int n,int k,int bits,cuda
         return cudaErrorInvalidValue;
     if(const int kc=splitk_chunk(n,k,groups);kc&&partial&&counts&&j.tokens>=1&&j.tokens<=8&&
        partial_floats>=exl3_dense_splitk_floats(n,k,groups)&&count_slots>=size_t(groups)*(n/128)){
+        if(kc==1024&&j.tokens<=4&&(bits==4||bits==5)&&(smem_cfg().mask>>bits&1))   // s0ma change 150
+            return bits==5?launch_smem<5>(t,j,n,k,xs,os,groups,group_x,group_out,partial,counts,s)
+                          :launch_smem<4>(t,j,n,k,xs,os,groups,group_x,group_out,partial,counts,s);
         switch(kc){
             case 1024: return launch_splitk<1024>(t,j,n,k,bits,xs,os,groups,group_x,group_out,partial,counts,s);
             case 512: return launch_splitk<512>(t,j,n,k,bits,xs,os,groups,group_x,group_out,partial,counts,s);
@@ -853,14 +1000,16 @@ cudaError_t exl3_dense_prefill(const DeviceExpert* t,GemmJob j,int n,int k,int b
     return cudaGetLastError();
 }
 // s0ma change 43: decode of one dense tensor into FP32 rows (Sero's K4 head: the logits), the unsplit kernel
-cudaError_t exl3_dense_f32(const DeviceExpert* t,GemmJob j,int n,int k,int bits,cudaStream_t s,int x_stride,int out_stride){
+cudaError_t exl3_dense_f32(const DeviceExpert* t,GemmJob j,int n,int k,int bits,cudaStream_t s,int x_stride,int out_stride,
+                           int columns){
     const int xs=x_stride?x_stride:k,os=out_stride?out_stride:n;
-    if(!t||n<=0||n%128||k<=0||k%128||k>8192||xs<k||os<n||j.tokens<1)return cudaErrorInvalidValue;
+    if(!t||n<=0||n%128||k<=0||k%128||k>8192||xs<k||os<n||j.tokens<1||columns<0||columns>n||columns%128)return cudaErrorInvalidValue;
+    const int tiles=columns/128;   // s0ma change 151: 0, every tile
     switch(bits){
-        case 2: return launch_one_k<2,float>(t,j,n,k,xs,os,1,0,0,s);
-        case 3: return launch_one_k<3,float>(t,j,n,k,xs,os,1,0,0,s);
-        case 4: return launch_one_k<4,float>(t,j,n,k,xs,os,1,0,0,s);
-        case 5: return launch_one_k<5,float>(t,j,n,k,xs,os,1,0,0,s);
+        case 2: return launch_one_k<2,float>(t,j,n,k,xs,os,1,0,0,s,tiles);
+        case 3: return launch_one_k<3,float>(t,j,n,k,xs,os,1,0,0,s,tiles);
+        case 4: return launch_one_k<4,float>(t,j,n,k,xs,os,1,0,0,s,tiles);
+        case 5: return launch_one_k<5,float>(t,j,n,k,xs,os,1,0,0,s,tiles);
         default: return cudaErrorInvalidValue;
     }
 }

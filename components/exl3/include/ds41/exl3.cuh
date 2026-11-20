@@ -39,6 +39,11 @@ cudaError_t exl3_dense(const DeviceExpert* table, GemmJob job, int n, int k, int
                        float* partial = nullptr, size_t partial_floats = 0, unsigned* counts = nullptr,
                        size_t count_slots = 0);
 size_t exl3_dense_splitk_floats(int n, int k, int groups);
+// s0ma change 150: exl3_dense's split-K launches at chunk 1024 of jobs of 1..4 rows, for the widths in bits_mask
+// (1 << 5 for K5, | 1 << 4 for K4), through decode_splitk_smem: warps across a tile a CTA wn (1, 2 or 4) and slices in
+// flight a warp stages (4 or 6). Bit-identical to the default kernels. The engine reads DS41_EXL3_DENSE_SMEM ("5" or
+// "45"), DS41_EXL3_DENSE_SMEM_WN and DS41_EXL3_DENSE_SMEM_ST once; this overrides them (bits_mask 0: off).
+void exl3_dense_smem_config(int bits_mask, int wn, int stages);
 // s0ma change 40: the routed experts' grouped launch with K split across CTAs (partials summed in a fixed order; the
 // same products in another order). bits: a device width per expert id, or nullptr and `uniform`. Scratch as above:
 // exl3_var_splitk_floats() floats and count*n/128 zeroed slots, left zeroed. Without enough, the unsplit launch.
@@ -81,8 +86,10 @@ cudaError_t exl3_dense_prefill(const DeviceExpert* table, GemmJob job, int n, in
                                int x_stride = 0, int out_stride = 0);
 // s0ma change 43: exl3_dense's decode (no split, no groups) writing FP32 rows: job.output points to floats and
 // out_stride counts floats. The values are those the BF16 launch rounds. Decode rows: 1..8 (1..4 for k = 8192).
+// s0ma change 151: columns > 0 (a multiple of 128, at most n) computes only each row's first `columns` outputs, each
+// as the full launch computes it (the drafter's DS41_SPARK_VOCAB_CUT).
 cudaError_t exl3_dense_f32(const DeviceExpert* table, GemmJob job, int n, int k, int bits, cudaStream_t stream,
-                           int x_stride = 0, int out_stride = 0);
+                           int x_stride = 0, int out_stride = 0, int columns = 0);
 cudaError_t grouped_exl3_var(const DeviceExpert* table, const GemmJob* jobs, int count,
                              Projection projection, int n, int k, const uint8_t* bits, cudaStream_t stream, int max_tokens = 8);
 // s0ma change 122: gate (gate_jobs) and up (up_jobs) of the same `count` experts in one launch, k 5120: each CTA the

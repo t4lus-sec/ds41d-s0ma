@@ -70,6 +70,34 @@ __device__ __forceinline__ void dqk(const TileW<BITS>& w, Pair& f0, Pair& f1, in
         }
     }
 }
+// s0ma change 150: dqk with the tile's 8*BITS words read from shared memory (tw, in the tile's order) instead of
+// exchanged by shuffles: the same words, windows, shifts and decode_pair calls, so the same eight weights.
+template<int BITS>
+__device__ __forceinline__ void dqk_smem(const uint32_t* tw, Pair& f0, Pair& f1, int lane) {
+    constexpr int W = 8 * BITS;
+    if constexpr (8 * BITS <= 32) {
+        const int b1=(lane*8+257)*BITS, b2=b1+7*BITS;
+        const int i0=(b1-16)/32, i2=(b2-1)/32, s=(i2+1)*32-b2;
+        const uint32_t a=tw[i0%W], b=tw[i2%W];
+        const uint64_t joined=(uint64_t(a)<<32)|b;
+        const uint32_t w7=joined>>s, w3=joined>>(s+4*BITS);
+        f0.v[0]=decode_pair((w3>>(3*BITS))&65535,(w3>>(2*BITS))&65535);
+        f0.v[1]=decode_pair((w3>>BITS)&65535,w3&65535);
+        f1.v[0]=decode_pair((w7>>(3*BITS))&65535,(w7>>(2*BITS))&65535);
+        f1.v[1]=decode_pair((w7>>BITS)&65535,w7&65535);
+    } else {
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int b0 = (lane * 8 + 4 * h + 257) * BITS - 16, b2 = b0 + 3 * BITS + 16;
+            const int i0 = b0 / 32, i2 = (b2 - 1) / 32, s2 = (i2 + 1) * 32 - b2;
+            const uint32_t a = tw[i0 % W], b = tw[i2 % W];
+            const uint32_t x = uint32_t(((uint64_t(a) << 32) | b) >> s2);
+            Pair &f = h ? f1 : f0;
+            f.v[0] = decode_pair((x >> (3 * BITS)) & 65535, (x >> (2 * BITS)) & 65535);
+            f.v[1] = decode_pair((x >> BITS) & 65535, x & 65535);
+        }
+    }
+}
 __device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4], Pair b) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"

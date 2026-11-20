@@ -211,7 +211,9 @@ void battention_core(int l, int64_t pos, int m) {
   bool uniform=pos>0 && std::min(512,int((pos+1)/ratio))==k;
   if(owner<0) uniform=pos>0;
   if(uniform) {
-    if(k) CK(ds41_attn_sparse_split(q.p,gather.p,w(p+".attn_sink").data.as<float>(),
+    if(k&&qkpv_on()) CK(ds41_attn_sparse_qkpv(q.p,gather.p,w(p+".attn_sink").data.as<float>(),   // s0ma change 152
+        local_idx.as<int32_t>(),o.p,sparse_scores.as<float>(),attn_counts.as<unsigned>(),m,128+k,16,stream));
+    else if(k) CK(ds41_attn_sparse_split(q.p,gather.p,w(p+".attn_sink").data.as<float>(),
         local_idx.as<int32_t>(),o.p,sparse_scores.as<float>(),m,128+k,16,stream));
     else CK(ds41_attn_sparse(q.p,gather.p,w(p+".attn_sink").data.as<float>(),
         local_idx.as<int32_t>(),o.p,m,128,16,stream));
@@ -867,13 +869,14 @@ void ensure_lanes() {
       &logits,&scores,&top,&visible,&position_device,&blocks,&block_visible,&chosen_blocks,
       &candidate_ids,&candidate_top,&top_scratch,&rows_raw,&scales_raw,&rows_bf,&engram_kv,
       &rows_interleaved,&braw_kv,&braw_score,&batch_tokens,&route_source,&route_slots,
-      &bx,&bxs,&broute,&bxh,&compact_down,&sparse_scores,&work_jobs,&work_up_jobs,&work_down_jobs,
+      &bx,&bxs,&broute,&bxh,&compact_down,&sparse_scores,&attn_counts,&work_jobs,&work_up_jobs,&work_down_jobs,
       &work_rows,&batch_frequencies,&compressed_frequencies,&lengths1,&lengths2,
       &packed_keys,&packed_globals};
   if(woa_scratch.bytes) members.push_back(&woa_scratch);
   for(Device *d:members) {
     if(d->mapped_host) throw std::logic_error("lane scratch must be device memory");
     Device spare; spare.resize(d->bytes); total+=d->bytes;
+    if(d==&attn_counts) CK(cudaMemset(spare.p,0,spare.bytes));   // s0ma change 152: counts start zeroed
     lane_slots.emplace_back(d,std::move(spare));
   }
   std::cerr<<"verify lanes: lane B scratch "<<total/1048576.0<<" MiB\n";

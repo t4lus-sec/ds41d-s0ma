@@ -553,6 +553,9 @@ class Native final : public Forward, public hotpath::GateEvidence {
   Device route_source{36*4}, route_slots{36*4}, bx{36*H}, bxs{36*H/32}, broute{36*4};
   Device bxh; // EXL3: 36 gathered BF16 rows
   Device compact_down{36*H*2}, sparse_scores{6*64*640*4};
+  // s0ma change 152: ds41_attn_sparse_qkpv's counts (6 rows x 4 head groups), zeroed at load and left zeroed by it
+  Device attn_counts{6*4*4};
+  static bool qkpv_on(){static const bool v=[]{const char*e=std::getenv("DS41_ATTN_QKPV");return e&&e[0]=='1';}();return v;}
   Device work_jobs{36*sizeof(ds41::GemmJob)}, work_up_jobs{36*sizeof(ds41::GemmJob)},
       work_down_jobs{36*sizeof(ds41::GemmJob)}, work_rows{36*4};
   std::array<std::vector<ds41::ExpertId>,40> previous_routes;
@@ -984,6 +987,7 @@ public:
         read_json(c.weights + "/config.json").at("eos_token_id").get<int>();
     CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     for (auto &e : route_events) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    CK(cudaMemset(attn_counts.p, 0, attn_counts.bytes));   // s0ma change 152
     vram_checkpoint("native_members_before_cublas");
     if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS)
       throw std::runtime_error("cublasCreate");
@@ -3117,7 +3121,12 @@ private:
                           k, pos, 1, ratio, gather.p, local_idx.as<int32_t>(),
                           stream));
     int columns = (pos == 0 ? 1 : 128) + k;
-    if (owner >= 0 && pos > 0)
+    if (owner >= 0 && pos > 0 && qkpv_on())   // s0ma change 152: one launch, the same values
+      CK(ds41_attn_sparse_qkpv(
+          q.p, gather.p, w(p + ".attn_sink").data.as<float>(),
+          local_idx.as<int32_t>(), o.p, attn_scores.as<float>(), attn_counts.as<unsigned>(), 1, columns, 16,
+          stream));
+    else if (owner >= 0 && pos > 0)
       CK(ds41_attn_sparse_split(
           q.p, gather.p, w(p + ".attn_sink").data.as<float>(),
           local_idx.as<int32_t>(), o.p, attn_scores.as<float>(), 1, columns, 16,

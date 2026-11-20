@@ -92,7 +92,9 @@ template<bool Fused> __device__ __forceinline__ void ds41_qk_body(
  }
 }
 
-template<bool Fused> __device__ __forceinline__ void ds41_pv_body(const float* __restrict__ attn_sink, const bfloat16_t* __restrict__ kv, bfloat16_t* __restrict__ o, const bfloat16_t* __restrict__ q, const int* __restrict__ topk_idxs, int b, int m, int n, int topk, const float* scores, const ds41_attn_kv_source& fs) {DS41_PDL_WAIT();
+// s0ma change 152: Ldcg reads the scores through L2 (__ldcg): the same values, for ds41_qkpv_kernel, whose scores
+// were written by other CTAs of the same launch
+template<bool Fused,bool Ldcg=false> __device__ __forceinline__ void ds41_pv_body(const float* __restrict__ attn_sink, const bfloat16_t* __restrict__ kv, bfloat16_t* __restrict__ o, const bfloat16_t* __restrict__ q, const int* __restrict__ topk_idxs, int b, int m, int n, int topk, const float* scores, const ds41_attn_kv_source& fs) {DS41_PDL_WAIT();
   q += int64_t(blockIdx.y)*b*512;
   o += int64_t(blockIdx.y)*b*512;
   if constexpr(!Fused) kv += int64_t(blockIdx.x)*topk*512;
@@ -158,7 +160,10 @@ template<bool Fused> __device__ __forceinline__ void ds41_pv_body(const float* _
     for(int i=0;i<4;++i){
       int h=(i/2)*8+(int(threadIdx.x)&31)/4;
       int r=(int(threadIdx.x)/32)*8+(int(threadIdx.x)&3)*2+i%2;
-      acc_s[i]=(h<b && t*64+r<topk)?scores[(int64_t(blockIdx.x)*64+blockIdx.y*b+h)*topk+t*64+r]:-CUDART_INF_F;
+      if(h<b && t*64+r<topk){
+        const float* at=scores+(int64_t(blockIdx.x)*64+blockIdx.y*b+h)*topk+t*64+r;
+        if constexpr(Ldcg) acc_s[i]=__ldcg(at); else acc_s[i]=*at;
+      } else acc_s[i]=-CUDART_INF_F;
     }
     *(float2*)(scores_max_prev + 0) = *(float2*)(scores_max + 0);
     __syncthreads();
@@ -251,4 +256,24 @@ extern "C" __global__ void __launch_bounds__(256, 1) ds41_pv_kernel(const float*
 }
 extern "C" __global__ void __launch_bounds__(256, 1) ds41_pv_fused_kernel(const float* __restrict__ attn_sink, const bfloat16_t* __restrict__ kv, bfloat16_t* __restrict__ o, const bfloat16_t* __restrict__ q, const int* __restrict__ topk_idxs, int b, int m, int n, int topk, const float* scores, const ds41_attn_kv_source fs) {
   ds41_pv_body<true>(attn_sink, kv, o, q, topk_idxs, b, m, n, topk, scores, fs);
+}
+// s0ma change 152 (DS41_ATTN_QKPV=1): ds41_qk_kernel and ds41_pv_kernel in one launch. The grid is the qk kernel's
+// (rows, 64/heads, tiles of 64 entries); each CTA computes its tile's scores as ds41_qk_kernel does, and the last of a
+// (row, head group)'s tiles to finish (a count in counts[row * gridDim.y + group], left zeroed) then computes that
+// pair's output as ds41_pv_kernel's CTA does, from the same scores. The same values in the same order: bit-identical,
+// one launch a layer fewer, and the PV part starts as the last tile's scores land.
+extern "C" __global__ void __launch_bounds__(256,1) ds41_qkpv_kernel(const float* __restrict__ attn_sink,
+ const bfloat16_t* kv,bfloat16_t* o,const bfloat16_t* q,const int* topk_idxs,int b,int m,int n,int topk,float* scores,
+ unsigned* counts){
+ ds41_qk_body<false>(q, kv, topk_idxs, scores, b, m, n, topk, ds41_attn_kv_source{});
+ __shared__ int last;
+ __threadfence();
+ __syncthreads();
+ unsigned* cnt=counts+blockIdx.x*gridDim.y+blockIdx.y;
+ if(!threadIdx.x) last=atomicAdd(cnt,1u)==gridDim.z-1;
+ __syncthreads();
+ if(!last) return;
+ __threadfence();
+ if(!threadIdx.x) *cnt=0u;
+ ds41_pv_body<false,true>(attn_sink, kv, o, q, topk_idxs, b, m, n, topk, scores, ds41_attn_kv_source{});
 }

@@ -68,6 +68,12 @@ int ds41_attn_sparse(const void* q, const void* gathered, const float* sink,
 int ds41_attn_sparse_split(const void* q, const void* gathered, const float* sink,
                           const int32_t* local_idx, void* o, float* scores,
                           int rows, int topk, int tile_heads, void* stream);
+/* s0ma change 152: ds41_attn_sparse_split's two kernels as one launch: the qk grid, and the last tile of each (row,
+ * head group) to finish computes its softmax and PV as the second kernel would. Bit-identical. counts is caller-owned
+ * zeroed scratch, rows * 64/tile_heads uint32, and is left zeroed. */
+int ds41_attn_sparse_qkpv(const void* q, const void* gathered, const float* sink,
+                          const int32_t* local_idx, void* o, float* scores, unsigned* counts,
+                          int rows, int topk, int tile_heads, void* stream);
 /* s0ma change 146: the selected entries read straight from the caches. A source names what a gather would read:
  * the window ring (swa, capacity), the compressed cache (global_kv, global_capacity, top_idx[rows,k], ratio), the
  * first query position (start, or *dynamic_start when not NULL), the window width (128; the cold prefill's own

@@ -448,6 +448,14 @@ def environment(cfg, render=True):
         env.setdefault('DS41_HC_FAST', '1')
         env.setdefault('DS41_LOOKAHEAD_RAM_FIRST', '1')
         env.setdefault('DS41_MOE_SPLIT_UPLOAD', '1')
+        # s0ma change 153: the two exact prefill changes, measured together on 2026-11-20 (3 rounds, sero, seeds 21 and
+        # 22, tokens 14/14 identical in every run): change 145's Engram projection 256 rows a launch
+        # (DS41_PREFILL_ENGRAM_WIDE) and change 146's attention reading the KV caches itself (DS41_PREFILL_FUSED_GATHER).
+        # Mean first token 1.092 -> 1.042 s (-4.6%, every B run below every A run); the prefill layers of the 7,999-row
+        # prompt 3,077 -> 2,839 ms (-7.7%), of the 2,335-row one 1,882 -> 1,828 ms (-2.9%); decode within spread (+0.5%).
+        # A lab --env NAME=0 turns one off
+        env.setdefault('DS41_PREFILL_ENGRAM_WIDE', '1')
+        env.setdefault('DS41_PREFILL_FUSED_GATHER', '1')
         # s0ma change 58: up to 8 GiB a prompt of the experts its last 256 rows routed and its sweep read from the drive,
         # into the RAM tier as they pass (change 57). Seed 22, 48 GiB tier: 41.2-42.8 -> 45.07 tok/s (three runs of
         # the build before), NVMe misses 7,842-7,879 -> 6,527, verify 54.1 -> 51.0 ms a step, tokens 7/7 identical.

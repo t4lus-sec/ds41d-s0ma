@@ -28,6 +28,7 @@
 #include "ds41/prefill/kernels.cuh"
 #include "ds41/prefill/stager.hpp"
 #include "ds41/vision.hpp"
+#include "ds41/spark.h"   // s0ma change 151: ds41_spark_vocab_cut
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -1373,7 +1374,7 @@ public:
             // s0ma change 43: the drafter's logits through Sero's head when it replaced the native one
             dense_of("head") ? +[](void *user, const void *x, float *out, int rows, void *s) -> int {
               auto *self = static_cast<Native *>(user);
-              return self->service_call([&] { self->sero_head(x, out, rows, static_cast<cudaStream_t>(s)); });
+              return self->service_call([&] { self->sero_head(x, out, rows, static_cast<cudaStream_t>(s), ds41_spark_vocab_cut()); });
             } : nullptr};
   }
   ds41_target_tensor_v1
@@ -2818,14 +2819,16 @@ private:
   }
   // s0ma change 43: FP32 logits [m, V] from the final norm's BF16 rows [m, H] through Sero's K4 head, 8 rows a launch;
   // false (nothing enqueued) when the native head is in use
-  bool sero_head(const void *in, void *out, int m, cudaStream_t s) {
+  // s0ma change 151: n > 0 computes only the first n logits of each row (rows keep their stride V; the drafter's
+  // DS41_SPARK_VOCAB_CUT). Each 128-column tile is computed as the full launch computes it.
+  bool sero_head(const void *in, void *out, int m, cudaStream_t s, int n = 0) {
     const DenseExl3 *d = dense_of("head");
     if (!d) return false;
     const auto *table = static_cast<const ds41::DeviceExpert *>(dense_table.p);
     for (int r = 0; r < m; r += 8) {
       ds41::GemmJob job{ds41::ExpertId(d->index), std::min(8, m - r), static_cast<const uint8_t *>(in) + size_t(r) * H * 2,
                         nullptr, reinterpret_cast<__nv_bfloat16 *>(static_cast<float *>(out) + size_t(r) * V)};
-      CK(ds41::exl3_dense_f32(table, job, V, H, d->bits, s));
+      CK(ds41::exl3_dense_f32(table, job, V, H, d->bits, s, 0, V, n));
     }
     return true;
   }

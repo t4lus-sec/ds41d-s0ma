@@ -2,12 +2,27 @@
 #define DS41_SPARK_H
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
 #define DS41_SPARK_ABI 1
 #define DS41_SPARK_RNG_VERSION 2
 #define DS41_SPARK_VOCAB 129280
+/* s0ma change 151: DS41_SPARK_VOCAB_CUT=n (a multiple of 128, 128 <= n < DS41_SPARK_VOCAB): the drafter's logits,
+ * Markov bias and GPU draws cover token ids [0, n) only; every id from n up gets logit -1e30 (probability 0), so q is
+ * zero there and the drafter never proposes one. The target's verification is unchanged (the full vocabulary), so
+ * outputs keep the target's distribution; only which tokens are drafted changes. 0 when unset or invalid. Read once
+ * per translation unit (the drafter, the target's head service and the bridge's draws use the same rule). */
+static inline int ds41_spark_vocab_cut(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("DS41_SPARK_VOCAB_CUT");
+        const int v = e ? atoi(e) : 0;
+        n = v >= 128 && v < DS41_SPARK_VOCAB && v % 128 == 0 ? v : 0;
+    }
+    return n;
+}
 typedef struct ds41_spark ds41_spark;
 enum ds41_spark_dtype { DS41_SPARK_BF16=0, DS41_SPARK_F32=1, DS41_SPARK_FP8=2, DS41_SPARK_U8=3 };
 /* All tensor views are device memory. FP8 scales bind separately as .scale.

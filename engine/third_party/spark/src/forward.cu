@@ -53,7 +53,9 @@ __global__ void gather_block(const bf16*ring,const bf16*block,bf16*out,int32_t*i
  if(i<B*width*512){int col=(i/512)%width,k=i%512;out[i]=col<count?ring[col*512+k]:block[(col-count)*512+k];}
  if(i<B*width){int col=i%width;idx[i]=col;}}
 __global__ void markov_input(const bf16*hd,const bf16*emb,float*out){DS41_PDL_WAIT();int i=threadIdx.x+blockIdx.x*blockDim.x;if(i<B*(H+256)){int row=i/(H+256),col=i%(H+256);out[i]=__bfloat162float(col<H?hd[row*H+col]:emb[col-H]);}}
-__global__ void add_bias(const float*u,const float*b,float*out){DS41_PDL_WAIT();int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<V)out[i]=__fadd_rn(u[i],b[i]);}
+__global__ void add_bias(const float*u,const float*b,float*out,int n=V){DS41_PDL_WAIT();int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)out[i]=__fadd_rn(u[i],b[i]);}
+// s0ma change 151: the logits past the drafted vocabulary, set once
+__global__ void fill_tail(float*out,int from){DS41_PDL_WAIT();int i=from+blockIdx.x*blockDim.x+threadIdx.x;if(i<V)out[i]=-1e30f;}
 __global__ void gather_expert(const bf16*x,const int32_t*ids,const float*w,bf16*out,float*rw,int expert,int count){DS41_PDL_WAIT();int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count*H)return;int selected=i/H,k=i%H,seen=0;for(int s=0;s<B*3;++s)if(ids[s]==expert){if(seen++==selected){out[i]=x[(s/3)*H+k];if(!k)rw[selected]=w[s];break;}}}
 __global__ void scatter_expert(const bf16*input,const int32_t*ids,bf16*out,int expert,int count){DS41_PDL_WAIT();int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count*H)return;int selected=i/H,k=i%H,seen=0;for(int s=0;s<B*3;++s)if(ids[s]==expert){if(seen++==selected){out[s*H+k]=input[i];break;}}}
 /* sol-dense Reduce.cuh geometry extended to cold seed rows. The launch shape
@@ -166,9 +168,18 @@ struct ds41_spark{
   else if(w.count("draft.head.weight"))CK(ds41_dense_head_compact(promoted.at<float>(),w.at("draft.head.weight").data,U.at<float>(),B,V,H,stream));
   else linear("head",promoted.p,U.p,B,V,H);drafted=true;capture=false;
  }
+ bool tail_set=false;   // s0ma change 151
  void markov(int k,int previous){if(!drafted||k<0||k>=5||previous<0||previous>=V)throw std::invalid_argument("Markov state/k/token");const auto&e=weight("mtp.2.markov_head.embed.weight");if(e.dtype!=DS41_SPARK_BF16||e.rows!=V||e.cols!=256)throw std::runtime_error("Markov embedding shape/dtype");
-  const auto*emb=(const bf16*)e.data+size_t(previous)*256;CK(ds41_dense_promote(emb,markov_x.at<float>(),256,stream));linear("mtp.2.markov_head.head",markov_x.p,markov_bias.p,1,V,256);
-  add_bias<<<(V+255)/256,256,0,stream>>>(U.at<float>(size_t(k)*V*4),markov_bias.at<float>(),biased_logits.at<float>());CK(cudaGetLastError());
+  const auto*emb=(const bf16*)e.data+size_t(previous)*256;CK(ds41_dense_promote(emb,markov_x.at<float>(),256,stream));
+  // s0ma change 151: with DS41_SPARK_VOCAB_CUT the bias only for ids [0, cut) (the head's first rows), the rest -1e30
+  if(const int cut=ds41_spark_vocab_cut()){
+   const auto&t=weight("mtp.2.markov_head.head.weight");if(t.rows!=V||t.cols!=256||t.dtype!=DS41_SPARK_F32)throw std::runtime_error("shape mtp.2.markov_head.head");
+   if(!tail_set){fill_tail<<<(V-cut+255)/256,256,0,stream>>>(biased_logits.at<float>(),cut);CK(cudaGetLastError());tail_set=true;}
+   CK(ds41_dense_cublas(blas,markov_x.p,t.data,markov_bias.p,1,cut,256,true,1,stream));
+   add_bias<<<(cut+255)/256,256,0,stream>>>(U.at<float>(size_t(k)*V*4),markov_bias.at<float>(),biased_logits.at<float>(),cut);CK(cudaGetLastError());
+  }else{
+  linear("mtp.2.markov_head.head",markov_x.p,markov_bias.p,1,V,256);
+  add_bias<<<(V+255)/256,256,0,stream>>>(U.at<float>(size_t(k)*V*4),markov_bias.at<float>(),biased_logits.at<float>());CK(cudaGetLastError());}
   markov_input<<<(B*(H+256)+255)/256,256,0,stream>>>(hd.at<bf16>(),emb,confidence_x.at<float>());CK(cudaGetLastError());linear("mtp.2.confidence_head.proj",confidence_x.p,confidence.p,B,1,H+256);
  }
 };

@@ -94,6 +94,7 @@ class SparkTarget final : public Forward, public DraftProvider {
   float last_confidence_ = std::numeric_limits<float>::quiet_NaN();
   // s0ma GPU draws: q [V] f64 and the kernels' scratch on the device, pinned copies for the host
   double *draw_q_dev_ = nullptr, *draw_q_host_ = nullptr;
+  bool q_tail_dirty_[5] = {true, true, true, true, true};   // s0ma change 151
   void *draw_scratch_ = nullptr, *draw_result_host_ = nullptr;
   // s0ma change 29 (DS41_SPARK_GPU_VERIFY=1): q stays on the device, one slot a draft position ([5, V] f64), and the
   // acceptance runs there (verify_draw.cu): p [6, V] f64, its scratch, a pinned copy of the result
@@ -1189,22 +1190,33 @@ public:
       cuda_checked(cudaMalloc(&draw_scratch_, ds41_draft_draw_scratch_bytes()));
       cuda_checked(cudaMallocHost(reinterpret_cast<void **>(&draw_q_host_), n * sizeof(double)));
       cuda_checked(cudaMallocHost(&draw_result_host_, 64));
+      std::fill(q_tail_dirty_, q_tail_dirty_ + 5, true);   // change 151: cudaMalloc leaves them unset
+      std::memset(draw_q_host_, 0, n * sizeof(double));
     }
     const float *data = nullptr, *confidence = nullptr;
     auto stream = static_cast<cudaStream_t>(weights_.cuda_stream);
+    // s0ma change 151: DS41_SPARK_VOCAB_CUT draws over ids [0, cut) only; q past it stays zero (set here when a copied
+    // step's one-hot or the allocation left it unset), so the verifier reads the same q over the whole vocabulary
+    const int cut = ds41_spark_vocab_cut();
+    const size_t drawn = cut ? size_t(cut) : n;
+    const int region = gpu_verify_on() ? k : 0;
+    if (cut && q_tail_dirty_[region]) {
+      cuda_checked(cudaMemsetAsync(draw_q_dev_ + size_t(region) * n + drawn, 0, (n - drawn) * sizeof(double), stream));
+      q_tail_dirty_[region] = false;
+    }
     if (timing_) { timing_events(); cuda_checked(cudaEventRecord(tev_[2], stream)); }   // s0ma change 80
     checked(ds41_spark_markov(spark_.get(), k, previous, &data, &confidence));
     // probabilities() floors a positive temperature at 1e-5; zero is greedy
     const double t = temperature > 0 ? std::max(temperature, 1e-5) : 0.0;
     void *result = nullptr;
     double *q_dev = draw_q_dev_ + (gpu_verify_on() ? size_t(k) * n : 0);
-    cuda_checked(cudaError_t(ds41_draft_draw_gpu(data, int(n), t, seed, step, slot, purpose, q_dev,
+    cuda_checked(cudaError_t(ds41_draft_draw_gpu(data, int(drawn), t, seed, step, slot, purpose, q_dev,
                                                  draw_scratch_, &result, stream)));
     if (timing_) cuda_checked(cudaEventRecord(tev_[3], stream));
     cuda_checked(cudaMemcpyAsync(draw_result_host_, result, 24, cudaMemcpyDeviceToHost, stream));
     cuda_checked(cudaMemcpyAsync(confidence_host_.get(), confidence, sizeof(float), cudaMemcpyDeviceToHost, stream));
     if (t > 0 && !gpu_verify_on())
-      cuda_checked(cudaMemcpyAsync(draw_q_host_, draw_q_dev_, n * sizeof(double), cudaMemcpyDeviceToHost, stream));
+      cuda_checked(cudaMemcpyAsync(draw_q_host_, draw_q_dev_, drawn * sizeof(double), cudaMemcpyDeviceToHost, stream));
     cuda_checked(cudaStreamSynchronize(stream));
     if (timing_) {   // s0ma change 80
       float ms = 0;
@@ -1221,7 +1233,7 @@ public:
     double c;
     std::memcpy(&token, r, 4);
     std::memcpy(&c, r + 8, 8);
-    if (token < 0 || size_t(token) >= n || !std::isfinite(c))
+    if (token < 0 || size_t(token) >= drawn || !std::isfinite(c))
       throw std::runtime_error(token == -2 ? "draft logits not finite" : "GPU draft draw found no token");
     last_confidence_ = *confidence_host_;
     if (capture_) { capture_conf_[k] = last_confidence_; capture_prev_[k] = previous; }   // change 70
@@ -1304,6 +1316,8 @@ public:
       cuda_checked(cudaMalloc(&draw_scratch_, ds41_draft_draw_scratch_bytes()));
       cuda_checked(cudaMallocHost(reinterpret_cast<void **>(&draw_q_host_), n * sizeof(double)));
       cuda_checked(cudaMallocHost(&draw_result_host_, 64));
+      std::fill(q_tail_dirty_, q_tail_dirty_ + 5, true);   // change 151
+      std::memset(draw_q_host_, 0, n * sizeof(double));
     }
     if (!onehot_host_) {
       void *h = nullptr;
@@ -1314,6 +1328,7 @@ public:
     double *q = draw_q_dev_ + size_t(k) * n;
     cuda_checked(cudaMemsetAsync(q, 0, n * sizeof(double), stream));
     cuda_checked(cudaMemcpyAsync(q + token, onehot_host_, sizeof(double), cudaMemcpyHostToDevice, stream));
+    q_tail_dirty_[k] = size_t(token) >= size_t(ds41_spark_vocab_cut());   // change 151: a 1 past the drawn ids
     capture_copy_ = true;   // change 70's capture records drafter steps only
     return q;
   }

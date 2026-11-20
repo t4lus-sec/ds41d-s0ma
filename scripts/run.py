@@ -456,6 +456,12 @@ def environment(cfg, render=True):
         # A lab --env NAME=0 turns one off
         env.setdefault('DS41_PREFILL_ENGRAM_WIDE', '1')
         env.setdefault('DS41_PREFILL_FUSED_GATHER', '1')
+        # s0ma change 155: change 150's K5 dense kernel from shared memory for Sero's wo_a (exact). 2026-11-20 A/B (3 rounds,
+        # sero, seed 21, tokens 7/7 identical in every run, WN 2 ST 6): verify 24.01 -> 23.72 ms a step (-1.2%, every B
+        # run below every A run), decode 86.40 -> 87.49 tok/s. dense_smem_check: wo_a 30.6-32.8 -> 21.0-23.9 us cold at
+        # 1-4 rows with WN 2 ST 4 (exl3.cu's default for K5). "45" adds Sero's K4 wo_b (24.3-26.3 -> 20.5-22.3 us,
+        # not yet A/B'd); a lab --env DS41_EXL3_DENSE_SMEM=0 turns it off
+        env.setdefault('DS41_EXL3_DENSE_SMEM', '5')
         # s0ma change 58: up to 8 GiB a prompt of the experts its last 256 rows routed and its sweep read from the drive,
         # into the RAM tier as they pass (change 57). Seed 22, 48 GiB tier: 41.2-42.8 -> 45.07 tok/s (three runs of
         # the build before), NVMe misses 7,842-7,879 -> 6,527, verify 54.1 -> 51.0 ms a step, tokens 7/7 identical.

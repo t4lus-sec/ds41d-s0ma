@@ -918,17 +918,20 @@ template<int KC> cudaError_t launch_splitk(const DeviceExpert* t,const GemmJob& 
     return cudaGetLastError();
 }
 // s0ma change 150: DS41_EXL3_DENSE_SMEM ("5": the K5 dense tensors, Sero's wo_a; "45": K4 too; unset or "0": off),
-// DS41_EXL3_DENSE_SMEM_WN (warps across a tile a CTA: 1, 2 (default) or 4) and DS41_EXL3_DENSE_SMEM_ST (slices in
-// flight a warp: 4 or 6 (default)), read once; exl3_dense_smem_config sets them (tests, benches). Split-K launches at
-// KC 1024 of jobs of 1..4 rows take decode_splitk_smem; anything else runs as before.
-struct SmemCfg { int mask = 0, wn = 2, st = 6; bool read = false; };
+// DS41_EXL3_DENSE_SMEM_WN (warps across a tile a CTA: 1, 2 or 4) and DS41_EXL3_DENSE_SMEM_ST (slices in flight a warp:
+// 4 or 6), read once; exl3_dense_smem_config sets them (tests, benches). Split-K launches at KC 1024 of jobs of 1..4
+// rows take decode_splitk_smem; anything else runs as before.
+// s0ma change 155: the defaults per width from dense_smem_check on the RTX PRO 6000 (2026-11-20, us cold at 1-4 rows):
+// K5 wo_a WN 2 ST 4 (21.0-23.9 against decode_splitk's 30.6-32.8), K4 wo_b WN 4 ST 4 (20.5-22.3 against 24.3-26.3).
+// _WN and _ST, when set, apply to both widths.
+struct SmemCfg { int mask = 0, wn[6] = {0, 0, 4, 4, 4, 2}, st[6] = {0, 0, 4, 4, 4, 4}; bool read = false; };
 SmemCfg& smem_cfg(){
     static SmemCfg c;
     if(!c.read){
         c.read=true;
         if(const char* v=std::getenv("DS41_EXL3_DENSE_SMEM"))for(const char* p=v;*p;++p)if(*p=='4'||*p=='5')c.mask|=1<<(*p-'0');
-        if(const char* v=std::getenv("DS41_EXL3_DENSE_SMEM_WN")){const int w=std::atoi(v);if(w==1||w==2||w==4)c.wn=w;}
-        if(const char* v=std::getenv("DS41_EXL3_DENSE_SMEM_ST")){const int s=std::atoi(v);if(s==4||s==6)c.st=s;}
+        if(const char* v=std::getenv("DS41_EXL3_DENSE_SMEM_WN")){const int w=std::atoi(v);if(w==1||w==2||w==4)c.wn[4]=c.wn[5]=w;}
+        if(const char* v=std::getenv("DS41_EXL3_DENSE_SMEM_ST")){const int t=std::atoi(v);if(t==4||t==6)c.st[4]=c.st[5]=t;}
     }
     return c;
 }
@@ -941,14 +944,17 @@ template<int BITS,int WN,int ST> cudaError_t launch_smem_wnst(const DeviceExpert
 template<int BITS> cudaError_t launch_smem(const DeviceExpert* t,const GemmJob& j,int n,int k,int xs,int os,int groups,int gx,
                                            int go,float* partial,unsigned* counts,cudaStream_t s){
     const SmemCfg& c=smem_cfg();
-    #define DS41_SMEM_CASE(W,S) if(c.wn==W&&c.st==S)return launch_smem_wnst<BITS,W,S>(t,j,n,k,xs,os,groups,gx,go,partial,counts,s);
+    const int wn=c.wn[BITS],st=c.st[BITS];
+    #define DS41_SMEM_CASE(W,S) if(wn==W&&st==S)return launch_smem_wnst<BITS,W,S>(t,j,n,k,xs,os,groups,gx,go,partial,counts,s);
     DS41_SMEM_CASE(1,4) DS41_SMEM_CASE(1,6) DS41_SMEM_CASE(2,4) DS41_SMEM_CASE(2,6) DS41_SMEM_CASE(4,4) DS41_SMEM_CASE(4,6)
     #undef DS41_SMEM_CASE
     return cudaErrorInvalidValue;
 }
 void exl3_dense_smem_config(int bits_mask,int wn,int stages){
     SmemCfg& c=smem_cfg();
-    c.mask=bits_mask; if(wn==1||wn==2||wn==4)c.wn=wn; if(stages==4||stages==6)c.st=stages;
+    c.mask=bits_mask;
+    if(wn==1||wn==2||wn==4)c.wn[4]=c.wn[5]=wn;
+    if(stages==4||stages==6)c.st[4]=c.st[5]=stages;
 }
 int splitk_chunk(int n,int k,int groups){
     const long tiles=long(groups)*(n/128);

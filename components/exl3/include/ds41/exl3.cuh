@@ -43,6 +43,8 @@ size_t exl3_dense_splitk_floats(int n, int k, int groups);
 // (1 << 5 for K5, | 1 << 4 for K4), through decode_splitk_smem: warps across a tile a CTA wn (1, 2 or 4) and slices in
 // flight a warp stages (4 or 6). Bit-identical to the default kernels. The engine reads DS41_EXL3_DENSE_SMEM ("5" or
 // "45"), DS41_EXL3_DENSE_SMEM_WN and DS41_EXL3_DENSE_SMEM_ST once; this overrides them (bits_mask 0: off).
+// s0ma change 155: by default K5 runs WN 2 ST 4 and K4 WN 4 ST 4 (the fastest of dense_smem_check on this card);
+// the variables, or a wn/stages given here, set both widths.
 void exl3_dense_smem_config(int bits_mask, int wn, int stages);
 // s0ma change 40: the routed experts' grouped launch with K split across CTAs (partials summed in a fixed order; the
 // same products in another order). bits: a device width per expert id, or nullptr and `uniform`. Scratch as above:

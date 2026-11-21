@@ -27,10 +27,13 @@ Mapping notes (documented deliberately, reference-faithful):
 import json
 import time
 import uuid
+import asyncio
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+
+from .streaming import GuardedStream, Lease
 
 from .backend import Backend
 from .core import _safe_cancel, build_submission, run_generation
@@ -401,7 +404,8 @@ def register_anthropic(
         chat_request = parse_anthropic_request(body, cfg.max_tokens_limit)
         thinking_mode = resolve_thinking_mode(chat_request.thinking)
 
-        slot, waited = await gate.acquire(gate.is_probe(chat_request.resolved_max_tokens()))
+        sem, waited = await gate.acquire(gate.is_probe(chat_request.resolved_max_tokens()))
+        slot = Lease(sem)   # s0ma change 156: released once, however the answer ends
         try:
             stream, _, token_ids = await build_submission(backend, encoder, chat_request)
         except (ValueError, AssertionError) as exc:
@@ -413,9 +417,11 @@ def register_anthropic(
             raise
 
         if chat_request.stream:
-            return StreamingResponse(
+            return GuardedStream(
                 _sse(chat_request, stream, thinking_mode, model_id,
                      prompt_tokens=len(token_ids), slot=slot, queue_wait_s=waited),
+                slot,
+                on_abandon=lambda: asyncio.get_running_loop().create_task(_safe_cancel(backend, stream.request_id)),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )

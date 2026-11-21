@@ -41,6 +41,8 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
+from .streaming import GuardedStream, Lease
+
 from . import encoding as enc
 from .backend import Backend, FinishEvent, SamplingParams, TokenEvent
 from .encoder import CharTokenizer, DEFAULT_MODEL_ID, Encoder
@@ -264,7 +266,8 @@ def create_app(
         except (ValueError, AssertionError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        slot, waited = await gate.acquire(gate.is_probe(request.resolved_max_tokens()))
+        sem, waited = await gate.acquire(gate.is_probe(request.resolved_max_tokens()))
+        slot = Lease(sem)   # s0ma change 156: released once, however the answer ends
         try:
             collector = TimingCollector()
             collector.waited_in_queue(waited)
@@ -296,10 +299,12 @@ def create_app(
             raise
 
         if request.stream:
-            return StreamingResponse(
+            return GuardedStream(
                 _sse_stream(request, stream, encoder, thinking_mode, model_id,
                             prompt_tokens=len(token_ids), collector=collector,
                             slot=slot),
+                slot,
+                on_abandon=lambda: asyncio.get_running_loop().create_task(_cancel(backend, stream.request_id)),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
             )

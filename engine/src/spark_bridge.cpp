@@ -313,6 +313,11 @@ class SparkTarget final : public Forward, public DraftProvider {
         throw std::runtime_error(std::string("DS41_SPARK_PATCH: ") + name + " is " + dtype_name(t.dtype) +
                                  ", the drafter binds " + (fp8 ? "BF16 for this FP8 weight" : dtype_name(view.dtype)));
       checked(ds41_spark_bind(spark_.get(), name, {t.device.get(), t.dtype, view.rows, view.columns}));
+      // s0ma change 157: an FP8 weight's BF16 patch keeps the FP8 path's activation rounding (as drafter_train.py
+      // trains it), so the stock weights as a patch draft as the stock drafter does (up to summation order).
+      // DS41_SPARK_PATCH_BF16_ACT=1: change 99's BF16 activations instead (for A/Bs)
+      static const bool bf16_act = [] { const char *v = std::getenv("DS41_SPARK_PATCH_BF16_ACT"); return v && v[0] == '1'; }();
+      if (fp8 && !bf16_act) checked(ds41_spark_mark_act_quant(spark_.get(), name));
       t.bound = true;
       ++bindings_;
       return;
@@ -1061,6 +1066,24 @@ public:
     train_kv_.shrink_to_fit();
     r["kv_bytes"] = uint64_t(ids.size()) * 3 * 512 * 2;
     return r;
+  }
+  std::vector<ScoreOutput> score_batch(const std::vector<ScoreItem> &items, int topk,
+                                       int cache_prefix_len, const PrefillOptions &o) override {
+    check();
+    if (prompt_active_ || incomplete_prompt_) throw std::logic_error("score_batch during a prompt");
+    target_->set_capture_sink(nullptr, nullptr);
+    struct RestoreSink {
+      SparkTarget *self;
+      ~RestoreSink() {
+        try { self->target_->set_capture_sink(ingest, self); } catch (...) {}
+        try {
+          self->checked(ds41_spark_reset(self->spark_.get()));
+          self->seed_mode_ = "unseeded";
+          for (auto &p : self->parked_) if (p) p->committed = 0;
+        } catch (...) {}
+      }
+    } restore{this};
+    return target_->score_batch(items, topk, cache_prefix_len, o);
   }
   Json counters() const override {
     auto out = target_->counters();

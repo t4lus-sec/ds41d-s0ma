@@ -203,6 +203,20 @@ public:
   virtual Json train_capture(const std::vector<int> &, const PrefillOptions &, const std::string &, int) {
     throw std::logic_error("train_capture unsupported");
   }
+  struct ScoreItem {
+    std::vector<int> ids;
+    int score_from = 0;
+  };
+  struct ScoreOutput {
+    int score_from = 0;
+    int rows = 0;
+    std::vector<int32_t> top_ids;
+    std::vector<float> top_lp;
+    std::vector<float> next_lp;
+  };
+  virtual std::vector<ScoreOutput> score_batch(const std::vector<ScoreItem> &, int, int, const PrefillOptions &) {
+    throw std::logic_error("score_batch unsupported");
+  }
   virtual bool supports_scratch_prefill() const { return false; }
   virtual int64_t scratch_context() const { return 0; }   // the longest probe prompt a scratch group takes
   // Diagnostic only: position-addressed, logically live bytes for X3/X3b.
@@ -233,11 +247,27 @@ public:
   // s0ma change 29: the last verify's logits, [its rows, vocab] f32 on the device, stream-ordered after verify()
   // returned and valid until the next verify(); nullptr when the target keeps none (DS41_SPARK_GPU_VERIFY off).
   virtual const float *device_logits(int &rows) const { rows = 0; return nullptr; }
+  // Native DFly2 drafter state: borrowed device pointers for the active conversation at `committed`.
+  struct Dfly2TargetState {
+    int64_t committed = 0;
+    const void *window[3] = {};       // windows[28,32,36], RING * 528B DS41_SWA_FP8
+    int window_capacity = 0;
+    const void *global_kv = nullptr;  // globals[20]->kv, capacity * 288B DS41_GLOBAL_FP4
+    int global_capacity = 0;
+    const int32_t *top[3] = {};       // int32[512] per layer 28/32/36 at committed - 1 (-1 padded)
+    const void *last_hidden = nullptr;// BF16[5120] post-final_norm at committed - 1
+    const float *rope_compressed = nullptr; // F32[rope_rows, 64] theta=160000 YaRN
+    int64_t rope_rows = 0;
+  };
+  virtual bool dfly2_state(Dfly2TargetState &) const { return false; }
 };
 std::unique_ptr<Forward> make_native(const Config &config);
 std::unique_ptr<Forward> make_spark_target(std::unique_ptr<Forward>,
                                            int fixed_width,
                                            bool policy_v2 = false);
+std::unique_ptr<Forward> make_dfly2_target(std::unique_ptr<Forward>,
+                                           const std::string &dir,
+                                           int fixed_width);
 std::unique_ptr<Forward> make_replay(const std::string &path);
 struct Sampling {
   double temperature = 1, top_p = 1;

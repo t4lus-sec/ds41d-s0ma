@@ -150,6 +150,11 @@ int main(int argc, char **argv) {
       if (socket.empty() || c.max_context < 1 || c.max_context > 1048576)
         throw std::invalid_argument("socket and valid max-context required");
       std::unique_ptr<Forward> model;
+#ifdef DS41_CUDA
+      const char *dfly2_env = std::getenv("DS41_DFLY2_DIR");
+      const bool use_dfly2 = c.spark && dfly2_env && *dfly2_env && std::string(dfly2_env) != "0";
+      if (use_dfly2) c.load_mtp = false;
+#endif
       if (!replay.empty())
         model = make_replay(replay);
 #ifdef DS41_CUDA
@@ -161,7 +166,9 @@ int main(int argc, char **argv) {
                                  "--replay-test is for protocol tests only");
 #endif
 #ifdef DS41_CUDA
-      if (c.spark)
+      if (use_dfly2)
+        model = make_dfly2_target(std::move(model), dfly2_env, c.spark_width);
+      else if (c.spark)
         model = make_spark_target(std::move(model), c.spark_width, c.spark_policy_v2);
 #endif
       serve(socket, std::move(model), c.max_context, c.prefix_cache, c.prefix_any_conversation,

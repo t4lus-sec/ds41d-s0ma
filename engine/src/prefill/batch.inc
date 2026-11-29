@@ -11,6 +11,7 @@ struct PrefillBatch {
 };
 std::unique_ptr<PrefillBatch> prefill_batch;
 void plinear(const std::string& name,const void* input,void* output,int n,int k,int rows) {
+  LoraAfter lora_after{this,name,input,output,rows};
   if(dense_linear(name,input,output,rows))return;   // s0ma change 34: Sero's EXL3 tensor
   auto &b=*prefill_batch;auto &weight=w(name+".weight");
   if(weight.shape!=std::vector<uint64_t>({uint64_t(n),uint64_t(k)}))throw std::runtime_error("prefill batch linear shape");
@@ -103,6 +104,7 @@ void pshared_batch(int l,int64_t first,int rows) {
   plinear(p+".w2",b.sa.p,b.shared.p,H,I,rows);
   CK(ds41::reduce_experts(pf.routed.as<Bf16>(base*6*H*2),pf.ids.as<int32_t>(base*6*4),
       b.shared.as<Bf16>(),b.y.as<Bf16>(),rows,6,H,stream));
+  memory_add(l,b.x.p,b.y.p,rows);   // the name adapter
   CK(ds41_dense_hc_post(b.y.p,pf.hidden.as<char>(base*HC*H*2),pf.ffn_post.as<float>(base*4*4),
       pf.ffn_comb.as<float>(base*16*4),b.h.p,rows,H,stream));
   pcopy(pf.hidden.as<char>(base*HC*H*2),b.h.p,size_t(rows)*HC*H*2);

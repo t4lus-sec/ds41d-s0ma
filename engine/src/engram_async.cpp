@@ -1,13 +1,20 @@
 #include "ds41/engram_async.hpp"
 #include "ds41/engram.h"
 #include <dlfcn.h>
+#include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
+#include <unordered_map>
 namespace ds41e {
 struct EngramAsync::Impl {
   void *library = nullptr;
   ds41_engram_store *store = nullptr;
   uint64_t cache_rows = 0;   // s0ma change 119
+  // the name adapter's Engram overlay, per Engram layer (1, 14): row id -> its index in raw (read-only once set)
+  std::unordered_map<int64_t, size_t> overlay_index[2];
+  std::vector<uint8_t> overlay_raw[2];
+  std::atomic<uint64_t> overlay_swapped{0};
   decltype(&ds41_engram_open) open;
   decltype(&ds41_engram_close) close;
   decltype(&ds41_engram_submit) submit;
@@ -101,14 +108,47 @@ const void *EngramAsync::Ticket::wait(size_t expected_rows) {
   owner->check(owner->data(t, &data, &count));
   if (!data || count != expected_rows)
     throw std::runtime_error("Engram ticket shape mismatch");
-  return data;
+  if (overlay.empty())
+    return data;
+  // the name adapter's overlay: a copy of the ticket's rows with the overlaid ones swapped in (pageable: every
+  // consumer copies it outside graph capture, or restages it through pinned memory first)
+  const size_t R = DS41_ENGRAM_ROW_BYTES;
+  patched.assign(static_cast<const uint8_t *>(data), static_cast<const uint8_t *>(data) + count * R);
+  for (const auto &[i, row] : overlay)
+    std::memcpy(patched.data() + i * R, row, R);
+  owner->overlay_swapped += overlay.size();
+  return patched.data();
 }
 std::unique_ptr<EngramAsync::Ticket>
 EngramAsync::submit(int layer, const std::vector<int64_t> &rows) {
   ds41_engram_ticket *ticket = nullptr;
   impl->check(
       impl->submit(impl->store, layer, rows.data(), rows.size(), &ticket));
-  return std::unique_ptr<Ticket>(new Ticket(impl, ticket));
+  std::unique_ptr<Ticket> t(new Ticket(impl, ticket));
+  if (layer == 1 || layer == 14) {
+    const int k = layer == 1 ? 0 : 1;
+    const auto &index = impl->overlay_index[k];
+    if (!index.empty())
+      for (size_t i = 0; i < rows.size(); ++i) {
+        auto it = index.find(rows[i]);
+        if (it != index.end())
+          t->overlay.push_back({i, impl->overlay_raw[k].data() + it->second * DS41_ENGRAM_ROW_BYTES});
+      }
+  }
+  return t;
+}
+void EngramAsync::set_overlay(int layer, const std::vector<int64_t> &rows, const std::vector<uint8_t> &raw) {
+  if (layer != 1 && layer != 14)
+    throw std::runtime_error("Engram overlay: layer " + std::to_string(layer) + " has no Engram");
+  if (raw.size() != rows.size() * DS41_ENGRAM_ROW_BYTES)
+    throw std::runtime_error("Engram overlay: " + std::to_string(raw.size()) + " bytes for " +
+                             std::to_string(rows.size()) + " rows");
+  const int k = layer == 1 ? 0 : 1;
+  impl->overlay_raw[k] = raw;
+  impl->overlay_index[k].clear();
+  for (size_t i = 0; i < rows.size(); ++i)
+    if (!impl->overlay_index[k].emplace(rows[i], i).second)
+      throw std::runtime_error("Engram overlay: row " + std::to_string(rows[i]) + " twice");
 }
 void EngramAsync::dequant(const void *raw, void *bf16, int rows, void *stream) {
   impl->check(impl->dequant(raw, bf16, rows, stream));
@@ -125,6 +165,7 @@ Json EngramAsync::stats() const {
           {"cache_capacity_rows", s.cache_capacity_rows},
           {"cache_live_rows", s.cache_live_rows},
           {"io_ms", s.io_ms},
-          {"total_ms", s.total_ms}};
+          {"total_ms", s.total_ms},
+          {"overlay_rows_swapped", impl->overlay_swapped.load()}};
 }
 } // namespace ds41e

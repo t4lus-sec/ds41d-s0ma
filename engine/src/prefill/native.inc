@@ -1417,6 +1417,177 @@ void lend_reclaim() {
 // prefill hands its sink into the drafter's ring rows (OUT.kv); this writes the target's top-k (OUT.top).
 bool train_all=false;int train_k=0;
 std::vector<int32_t> train_ids;std::vector<float> train_lp,train_rest;
+bool score_head_on=false;int score_head_k=0;
+std::vector<ScoreOutput>* score_head_out=nullptr;
+std::vector<int> score_cache_ids;std::shared_ptr<Snapshot> score_cache_snap;
+void score_head_rows(const PrefillData& pf,const std::vector<int>& input,size_t tail,int K,int score_from,ScoreOutput& out) {
+  const size_t n=tail,r_base=input.size()-tail;
+  out.score_from=score_from;out.rows=int(n);
+  out.top_ids.resize(n*size_t(K));out.top_lp.resize(n*size_t(K));out.next_lp.resize(n);
+  Device xb{8*H*2},fb{8*H*4},lb{size_t(8)*V*4},tid{size_t(8)*size_t(K)*4},tlp{size_t(8)*size_t(K)*4},tnid{8*4},tnlp{8*4};
+  std::array<int,8> hnid{};
+  for(size_t off=0;off<n;off+=8) {
+    const int m=int(std::min<size_t>(8,n-off));
+    for(int i=0;i<m;++i) {
+      const size_t r=r_base+off+size_t(i);
+      hnid[size_t(i)]=(r+1<input.size())?input[r+1]:-1;
+      pcopy(h.p,pf.hidden.as<char>(r*HC*H*2),HC*H*2);pcopy(pre.p,pf.previous_pre.as<char>(r*4*4),4*4);
+      CK(ds41_dense_hc_pre(h.p,pre.as<float>(),x.p,1,H,stream));norm("norm",x.p,x.p,H);
+      pcopy(xb.as<char>(size_t(i)*H*2),x.p,H*2);bf16_float(x.p,fb.as<float>(size_t(i)*H),H,stream);
+    }
+    CK(cudaMemcpyAsync(tnid.p,hnid.data(),size_t(m)*4,cudaMemcpyHostToDevice,stream));
+    if(sero_head(xb.p,lb.p,m,stream)){}
+    else if(fused_head)fused_head_logits(fb.p,lb.p,m);
+    else for(int i=0;i<m;++i)linear("head",fb.as<float>(size_t(i)*H),lb.as<float>(size_t(i)*V),V,H);
+    CK(ds41e::prefill::score_topk_logprobs(lb.as<float>(),m,V,K,tnid.as<int>(),tid.as<int>(),tlp.as<float>(),tnlp.as<float>(),stream));
+    CK(cudaMemcpyAsync(out.top_ids.data()+off*size_t(K),tid.p,size_t(m)*size_t(K)*4,cudaMemcpyDeviceToHost,stream));
+    CK(cudaMemcpyAsync(out.top_lp.data()+off*size_t(K),tlp.p,size_t(m)*size_t(K)*4,cudaMemcpyDeviceToHost,stream));
+    CK(cudaMemcpyAsync(out.next_lp.data()+off,tnlp.p,size_t(m)*4,cudaMemcpyDeviceToHost,stream));
+    CK(cudaStreamSynchronize(stream));
+  }
+}
+std::vector<ScoreOutput> score_batch(const std::vector<ScoreItem>& items,int topk,int cache_prefix_len,const PrefillOptions& base) override {
+  if(!config.prefill)throw std::logic_error("score_batch needs --prefill");
+  if(pending||multi.pending)throw std::logic_error("score_batch during an active verify");
+  if(items.empty()||topk<1||topk>1024)throw std::invalid_argument("score_batch: invalid items or topk");
+  if(cache_prefix_len<0)throw std::invalid_argument("score_batch: negative cache_prefix_len");
+  const size_t P=size_t(cache_prefix_len);
+  for(const auto &it:items) {
+    if(it.ids.empty()||int64_t(it.ids.size())>config.max_context||it.score_from<0||it.score_from>=int(it.ids.size()))
+      throw std::invalid_argument("score_batch: invalid item ids/score_from");
+    if(P&&(it.ids.size()<=P||size_t(it.score_from)<P||!std::equal(items[0].ids.begin(),items[0].ids.begin()+P,it.ids.begin())))
+      throw std::invalid_argument("score_batch: cache_prefix_len mismatch");
+  }
+  std::vector<ScoreOutput> results(items.size());
+  std::vector<uint8_t> touched(live_slots_.size()+1,0);
+  struct Cleanup {
+    Native &n;std::vector<uint8_t> &touched;bool &on;int &k;std::vector<ScoreOutput>*&out;
+    ~Cleanup() {
+      on=false;k=0;out=nullptr;
+      if(n.poisoned)return;
+      try {
+        if(n.committed>n.slot_context_&&n.slot_context_>0){n.reset();touched[0]=0;}
+        for(size_t s=1;s<touched.size();++s)if(touched[s]) {
+          n.swap_slot(int(s));n.reset();n.swap_slot(int(s));
+        }
+        if(touched[0])n.reset();
+      } catch(...) {}
+    }
+  } cleanup{*this,touched,score_head_on,score_head_k,score_head_out};
+  auto run_single=[&](const std::vector<int>& seq,PrefillMode mode,int score_from,ScoreOutput& dst) {
+    PrefillOptions o=base;o.mode=mode;o.logits_tail=seq.size()-size_t(score_from-int(committed));o.warm=false;o.images=nullptr;
+    bool lent_here=false;
+    if(lend_chunks_total&&!lend_prompt){lend_prompt=true;++lend_prompts;lend_retry=0;lent_here=true;prefill_lend(prefill_lend_need(seq.size()));}
+    struct LendOff{bool &on;bool h;~LendOff(){if(h)on=false;}} lo{lend_prompt,lent_here};
+    std::vector<ScoreOutput> one(1);
+    score_head_on=true;score_head_k=topk;score_head_out=&one;
+    (void)prefill(seq,o);
+    score_head_on=false;score_head_out=nullptr;
+    one[0].score_from=score_from;
+    dst=std::move(one[0]);
+  };
+  if(P>0) {
+    if(!score_cache_snap||score_cache_ids.size()!=P||!std::equal(score_cache_ids.begin(),score_cache_ids.end(),items[0].ids.begin())) {
+      reset();touched[0]=1;
+      std::vector<int> pfx(items[0].ids.begin(),items[0].ids.begin()+P);
+      PrefillOptions o=base;o.mode=PrefillMode::Cold;o.logits_tail=1;o.warm=false;o.images=nullptr;
+      bool lent_here=false;
+      if(lend_chunks_total&&!lend_prompt){lend_prompt=true;++lend_prompts;lend_retry=0;lent_here=true;prefill_lend(prefill_lend_need(pfx.size()));}
+      struct LendOff{bool &on;bool h;~LendOff(){if(h)on=false;}} lo{lend_prompt,lent_here};
+      score_head_on=false;
+      (void)prefill(pfx,o);
+      score_cache_snap=save_conversation();
+      if(!score_cache_snap)throw std::runtime_error("score_batch: save_conversation unsupported");
+      score_cache_ids=std::move(pfx);
+    }
+    const size_t max_slots=supports_prefill_multi()?size_t(live_slots()):1;
+    size_t idx=0;
+    while(idx<items.size()) {
+      size_t cnt=0,rows_sum=0;
+      if(max_slots>=2) {
+        while(idx+cnt<items.size()&&cnt<max_slots) {
+          const auto &it=items[idx+cnt];
+          if(int64_t(it.ids.size())>slot_context_)break;
+          const size_t sfx=it.ids.size()-P;
+          if(cnt>0&&rows_sum+sfx>6144)break;
+          rows_sum+=sfx;++cnt;
+        }
+      }
+      if(cnt>=2) {
+        if(committed>slot_context_)reset();
+        for(size_t s=1;s<cnt;++s){swap_slot(int(s));load_conversation(*score_cache_snap);touched[s]=1;swap_slot(int(s));}
+        load_conversation(*score_cache_snap);touched[0]=1;
+        std::vector<PrefillGroup> groups(cnt);
+        for(size_t s=0;s<cnt;++s) {
+          const auto &it=items[idx+s];
+          groups[s].slot=int(s);
+          groups[s].ids.assign(it.ids.begin()+P,it.ids.end());
+          groups[s].options=base;
+          groups[s].options.mode=PrefillMode::Append;
+          groups[s].options.logits_tail=it.ids.size()-size_t(it.score_from);
+          groups[s].options.warm=false;
+          groups[s].options.images=nullptr;
+        }
+        std::vector<ScoreOutput> batch_out(cnt);
+        score_head_on=true;score_head_k=topk;score_head_out=&batch_out;
+        bool ok=false;
+        try{(void)prefill_multi(groups,{});ok=true;}
+        catch(const PrefillDeclined&){ok=false;}
+        score_head_on=false;score_head_out=nullptr;
+        if(ok) {
+          for(size_t s=0;s<cnt;++s){batch_out[s].score_from=items[idx+s].score_from;results[idx+s]=std::move(batch_out[s]);}
+          idx+=cnt;continue;
+        }
+      }
+      const auto &it=items[idx];
+      load_conversation(*score_cache_snap);touched[0]=1;
+      std::vector<int> sfx(it.ids.begin()+P,it.ids.end());
+      run_single(sfx,PrefillMode::Append,it.score_from,results[idx]);
+      ++idx;
+    }
+  } else {
+    size_t idx=0;
+    while(idx<items.size()) {
+      size_t cnt=0,rows_sum=0;
+      if(supports_scratch_prefill()) {
+        while(idx+cnt<items.size()&&cnt<12) {
+          const auto &it=items[idx+cnt];
+          if(int64_t(it.ids.size())>scratch_context_)break;
+          if(cnt>0&&rows_sum+it.ids.size()>6144)break;
+          rows_sum+=it.ids.size();++cnt;
+        }
+      }
+      if(cnt>=2) {
+        std::vector<PrefillGroup> groups(cnt);
+        for(size_t s=0;s<cnt;++s) {
+          const auto &it=items[idx+s];
+          groups[s].slot=kScratch;
+          groups[s].ids=it.ids;
+          groups[s].options=base;
+          groups[s].options.mode=PrefillMode::Cold;
+          groups[s].options.logits_tail=it.ids.size()-size_t(it.score_from);
+          groups[s].options.warm=false;
+          groups[s].options.images=nullptr;
+        }
+        std::vector<ScoreOutput> batch_out(cnt);
+        score_head_on=true;score_head_k=topk;score_head_out=&batch_out;
+        bool ok=false;
+        try{(void)prefill_multi(groups,{});ok=true;}
+        catch(const PrefillDeclined&){ok=false;}
+        score_head_on=false;score_head_out=nullptr;
+        if(ok) {
+          for(size_t s=0;s<cnt;++s){batch_out[s].score_from=items[idx+s].score_from;results[idx+s]=std::move(batch_out[s]);}
+          idx+=cnt;continue;
+        }
+      }
+      const auto &it=items[idx];
+      reset();touched[0]=1;
+      run_single(it.ids,PrefillMode::Cold,it.score_from,results[idx]);
+      ++idx;
+    }
+  }
+  return results;
+}
 Json train_capture(const std::vector<int>& ids,const PrefillOptions& base,const std::string& out,int topk) override {
   if(!config.prefill)throw std::logic_error("train_capture needs --prefill");
   if(topk<1||topk>64||ids.empty())throw std::invalid_argument("train_capture: 1..64 top entries, a non-empty prompt");
@@ -1468,7 +1639,7 @@ std::vector<PrefillResult> prefill_multi(const std::vector<PrefillGroup>& groups
     if(g.slot==kScratch) {   // a probe: a whole prompt, cold, in scratch state
       const auto &o=g.options;
       if(g.ids.empty()||int64_t(g.ids.size())>scratch_context_||o.mode!=PrefillMode::Cold||(o.images&&!o.images->empty())||
-         o.logits_tail!=1||o.chunk_rows<1||o.chunk_rows>4096||o.dense_batch_rows<1||o.dense_batch_rows>8)
+         ((!score_head_on&&o.logits_tail!=1)||o.logits_tail<1||o.logits_tail>g.ids.size())||o.chunk_rows<1||o.chunk_rows>4096||o.dense_batch_rows<1||o.dense_batch_rows>8)
         throw PrefillDeclined("prefill_multi: probe group");
       for(int id:g.ids)if(id<0||id>=V)throw PrefillDeclined("prefill token id");
       total+=g.ids.size();
@@ -1476,7 +1647,7 @@ std::vector<PrefillResult> prefill_multi(const std::vector<PrefillGroup>& groups
     }
     if(g.slot<0||g.slot>int(live_slots_.size())||seen[size_t(g.slot)]++)throw PrefillDeclined("prefill_multi: slot");
     const auto &o=g.options;
-    if(g.ids.empty()||(o.images&&!o.images->empty())||o.logits_tail!=1||o.chunk_rows<1||o.chunk_rows>4096||
+    if(g.ids.empty()||(o.images&&!o.images->empty())||((!score_head_on&&o.logits_tail!=1)||o.logits_tail<1||o.logits_tail>g.ids.size())||o.chunk_rows<1||o.chunk_rows>4096||
        o.dense_batch_rows<1||o.dense_batch_rows>8)throw PrefillDeclined("prefill_multi: group options");
     for(int id:g.ids)if(id<0||id>=V)throw PrefillDeclined("prefill token id");
     const int64_t c=g.slot?live_slots_[size_t(g.slot-1)]->committed:committed;
@@ -1618,6 +1789,12 @@ std::vector<PrefillResult> prefill_multi(const std::vector<PrefillGroup>& groups
         int64_t tail=std::max<int64_t>(0,pf.end-128);
         for(int64_t pos=tail;pos<pf.end;++pos)
           pcopy(windows[l].as<char>(size_t(pos%RING)*528),pf.window.as<char>(size_t(pos%int64_t(pf.rows+128))*528),528);
+        if(dfly2_enabled && C.slot!=kScratch && (l==28 || l==32 || l==36)) {
+          const int s=(l-28)/4, k=int(std::min<int64_t>(512,pf.end));
+          char *dst=dfly_top.as<char>(size_t(s)*512*4);
+          CK(cudaMemsetAsync(dst,0xff,512*4,stream));
+          if(k>0) pcopy(dst,pf.selected.as<char>((pf.rows-1)*512*4),size_t(k)*4);
+        }
       });
       CK(cudaEventRecord(epilogue.end,stream));CK(cudaStreamSynchronize(stream));
       float epilogue_ms;CK(cudaEventElapsedTime(&epilogue_ms,epilogue.start,epilogue.end));
@@ -1629,8 +1806,13 @@ std::vector<PrefillResult> prefill_multi(const std::vector<PrefillGroup>& groups
                  <<" expert_ms="<<timings.value("expert_sweep_stream_ms",0.0)<<" epilogue_ms="<<epilogue_ms<<"\n";
       }
     }
-    for(auto &C:ctx) {
+    for(size_t ci=0;ci<ctx.size();++ci) {
+      auto &C=ctx[ci];
       auto &pf=*C.pf;const auto &input=C.g->ids;
+      if(score_head_on&&score_head_out&&ci<score_head_out->size()) {
+        score_head_rows(pf,input,C.g->options.logits_tail,score_head_k,0,(*score_head_out)[ci]);
+        continue;
+      }
       for(size_t r=input.size()-C.g->options.logits_tail;r<input.size();++r) {
         pcopy(h.p,pf.hidden.as<char>(r*HC*H*2),HC*H*2);pcopy(pre.p,pf.previous_pre.as<char>(r*4*4),4*4);
         CK(ds41_dense_hc_pre(h.p,pre.as<float>(),x.p,1,H,stream));norm("norm",x.p,x.p,H);
@@ -1652,6 +1834,14 @@ std::vector<PrefillResult> prefill_multi(const std::vector<PrefillGroup>& groups
       if(C.slot==kScratch){C.result.layers=C.pf->layers;continue;}   // s0ma change 96: a probe commits nothing
       in(C,[&]{
         auto &pf=*pref;
+        if(dfly2_enabled && pf.rows>0) {
+          const size_t last_r=pf.rows-1;
+          pcopy(h.p,pf.hidden.as<char>(last_r*HC*H*2),HC*H*2);
+          pcopy(pre.p,pf.previous_pre.as<char>(last_r*4*4),4*4);
+          CK(ds41_dense_hc_pre(h.p,pre.as<float>(),x.p,1,H,stream));
+          norm("norm",x.p,x.p,H);
+          pcopy(dfly_last_hidden.p,x.p,H*2);
+        }
         prefix.commit(C.g->ids,C.g->ids.size());
         committed=pf.end;
         if(around_captures)around_captures(i,true);
@@ -1877,12 +2067,19 @@ PrefillResult prefill(const std::vector<int>& input,const PrefillOptions& option
         CK(ds41::swiglu(sg.as<Bf16>(),su.as<Bf16>(),nullptr,sa.as<Bf16>(),1,I,10,stream));
         linear(p+".ffn.shared_experts.w2",sa.p,shared.p,H,I);
         CK(ds41::reduce_experts(pf.routed.as<Bf16>(r*6*H*2),pf.ids.as<int32_t>(r*6*4),shared.as<Bf16>(),y.as<Bf16>(),1,6,H,stream));
+        memory_add(l,x.p,y.p,1);   // the name adapter
         CK(ds41_dense_hc_post(y.p,pf.hidden.as<char>(r*HC*H*2),pf.ffn_post.as<float>(r*4*4),pf.ffn_comb.as<float>(r*16*4),next_h.p,1,H,stream));
         pcopy(pf.hidden.as<char>(r*HC*H*2),next_h.p,HC*H*2);
       }
       int64_t tail=std::max<int64_t>(0,pf.end-128);
       for(int64_t pos=tail;pos<pf.end;++pos)
         pcopy(windows[l].as<char>(size_t(pos%RING)*528),pf.window.as<char>(size_t(pos%int64_t(pf.rows+128))*528),528);
+      if(dfly2_enabled && (l==28 || l==32 || l==36)) {
+        const int s=(l-28)/4, k=int(std::min<int64_t>(512,pf.end));
+        char *dst=dfly_top.as<char>(size_t(s)*512*4);
+        CK(cudaMemsetAsync(dst,0xff,512*4,stream));
+        if(k>0) pcopy(dst,pf.selected.as<char>((pf.rows-1)*512*4),size_t(k)*4);
+      }
       CK(cudaEventRecord(epilogue.end,stream));CK(cudaStreamSynchronize(stream));
       float epilogue_ms;CK(cudaEventElapsedTime(&epilogue_ms,epilogue.start,epilogue.end));
       timings["engram_prestage_barrier_ms_cumulative"]=pf.engram_barrier_ms;
@@ -1926,6 +2123,8 @@ PrefillResult prefill(const std::vector<int>& input,const PrefillOptions& option
         CK(cudaMemcpyAsync(train_rest.data()+r0,trest.p,size_t(m)*4,cudaMemcpyDeviceToHost,stream));
         CK(cudaStreamSynchronize(stream));
       }
+    } else if(score_head_on&&score_head_out&&!score_head_out->empty()) {
+      score_head_rows(pf,input,options.logits_tail,score_head_k,0,(*score_head_out)[0]);
     } else
     for(size_t r=input.size()-options.logits_tail;r<input.size();++r) {
       pcopy(h.p,pf.hidden.as<char>(r*HC*H*2),HC*H*2);pcopy(pre.p,pf.previous_pre.as<char>(r*4*4),4*4);
@@ -1945,6 +2144,14 @@ PrefillResult prefill(const std::vector<int>& input,const PrefillOptions& option
         if((after[i]&1)!=(residency_before[i]&1))throw std::runtime_error("prefill changed decode VRAM membership");
     } else if(!residency_before.empty()&&p_residency(*experts)!=residency_before)
       throw std::runtime_error("prefill changed decode tier membership; quiesce competing admissions");
+    if(dfly2_enabled && pf.rows>0) {
+      const size_t last_r=pf.rows-1;
+      pcopy(h.p,pf.hidden.as<char>(last_r*HC*H*2),HC*H*2);
+      pcopy(pre.p,pf.previous_pre.as<char>(last_r*4*4),4*4);
+      CK(ds41_dense_hc_pre(h.p,pre.as<float>(),x.p,1,H,stream));
+      norm("norm",x.p,x.p,H);
+      pcopy(dfly_last_hidden.p,x.p,H*2);
+    }
     prefix.commit(input,input.size());
     committed=pf.end;
     mark("check");

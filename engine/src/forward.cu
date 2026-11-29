@@ -21,6 +21,8 @@
 #include "ds41/engram_async.hpp"
 #include "ds41/exl3.cuh"
 #include "ds41/kernels.cuh"
+#include "ds41/memory_adapter.hpp"
+#include <exception>   // the name adapter (DS41_MEMORY_ADAPTER)
 #include "ds41/native_store.hpp"
 #include "ds41/offload.hpp"
 #include "ds41/ops.cuh"
@@ -312,6 +314,20 @@ class Native final : public Forward, public hotpath::GateEvidence {
   Store source;
   EngramHash hash;
   cudaStream_t stream = nullptr;
+  // the name adapter's memory (DS41_MEMORY_ADAPTER): y += memory(x) at its layer's FFN output, x the FFN input
+  std::unique_ptr<MemoryAdapter> memory_adapter;
+  void memory_add(int l, const void *x, void *y, int m) {
+    if (memory_adapter && l == memory_adapter->layer()) memory_adapter->add(x, y, m, stream);
+  }
+  // the adapter's LoRA (attn.wq_b / attn.wo_b): out += scale * (in A^T) B^T after the projection, in every path's
+  // linear (linear, blinear, plinear, clinear), on every return (LoraAfter's destructor)
+  void lora_add(const std::string &name, const void *in, void *out, int m) {
+    if (memory_adapter && memory_adapter->has_lora()) memory_adapter->lora(name, in, out, m, stream);
+  }
+  struct LoraAfter {
+    Native *s; const std::string &name; const void *in; void *out; int m;
+    ~LoraAfter() noexcept(false) { if (!std::uncaught_exceptions()) s->lora_add(name, in, out, m); }
+  };
   cublasHandle_t blas = nullptr;
   std::map<std::string, Weight> weights;
   // s0ma change 34 (N1): 0xSero's dense EXL3 tensors in place of native FP8 ones (DS41_SERO_DENSE=1|DIR). Each is one
@@ -786,10 +802,13 @@ class Native final : public Forward, public hotpath::GateEvidence {
   struct LiveSlot {
     std::vector<Device> windows;
     std::map<int, std::unique_ptr<Global>> globals;
+    Device dfly_top, dfly_last_hidden;
     std::vector<int64_t> hash;
     ds41e::prefill::Prefix prefix;
     int64_t committed = 0;
   };
+  bool dfly2_enabled = false;
+  Device dfly_top, dfly_last_hidden, dfly_pending_top, dfly_pending_hidden;
   std::vector<std::unique_ptr<LiveSlot>> live_slots_;
   // s0ma change 91: a multi-conversation verify step (see Forward::verify_multi)
   struct Multi {
@@ -844,6 +863,10 @@ class Native final : public Forward, public hotpath::GateEvidence {
     auto sw = [&] {
       for (size_t i = 0; i < windows.size(); ++i) std::swap(windows[i], S.windows[i]);
       for (auto &[l, g] : globals) std::swap(g, S.globals.at(l));
+      if (dfly2_enabled) {
+        std::swap(dfly_top, S.dfly_top);
+        std::swap(dfly_last_hidden, S.dfly_last_hidden);
+      }
       hash.swap_history(S.hash);
       std::swap(prefix, S.prefix);
       std::swap(committed, S.committed);
@@ -859,6 +882,12 @@ class Native final : public Forward, public hotpath::GateEvidence {
     auto s = std::make_unique<LiveSlot>();
     for (int l = 0; l < 40; ++l) { s->windows.emplace_back(RING * 528); CK(cudaMemsetAsync(s->windows.back().p, 0, s->windows.back().bytes, stream)); }
     for (int l : {2, 8, 14, 20}) s->globals.emplace(l, std::make_unique<Global>(cap, l == 20 ? 1 : 2));
+    if (dfly2_enabled) {
+      s->dfly_top.resize(3 * 512 * 4);
+      s->dfly_last_hidden.resize(H * 2);
+      CK(cudaMemsetAsync(s->dfly_top.p, 0xff, s->dfly_top.bytes, stream));
+      CK(cudaMemsetAsync(s->dfly_last_hidden.p, 0, s->dfly_last_hidden.bytes, stream));
+    }
     return s;
   }
   int64_t scratch_context_ = 16384;   // DS41_PROBE_CONTEXT
@@ -1109,6 +1138,25 @@ public:
     if(!c.fuse_library.empty()) fused=std::make_unique<hotpath::FusedOps>(c.fuse_library);
     if (!c.engram_library.empty())
       async_engram = std::make_unique<EngramAsync>(c.engram_library, c);
+    memory_adapter = MemoryAdapter::from_env();   // the name adapter: DS41_MEMORY_ADAPTER=PATH/adapter-NAME
+    if (memory_adapter && memory_adapter->overlay_layer() >= 0) {   // its Engram overlay: rows swapped in the store
+      if (!async_engram)
+        throw std::runtime_error("DS41_MEMORY_ADAPTER: an Engram overlay needs the Engram store library");
+      async_engram->set_overlay(memory_adapter->overlay_layer(), memory_adapter->overlay_rows(),
+                                memory_adapter->overlay_raw());
+    }
+    dfly2_enabled = [] {
+      const char *v = std::getenv("DS41_DFLY2_DIR");
+      return v && *v && std::string(v) != "0";
+    }();
+    if (dfly2_enabled) {
+      dfly_top.resize(3 * 512 * 4);
+      dfly_last_hidden.resize(H * 2);
+      dfly_pending_top.resize(3 * 6 * 512 * 4);
+      dfly_pending_hidden.resize(6 * H * 2);
+      CK(cudaMemset(dfly_top.p, 0xff, dfly_top.bytes));
+      CK(cudaMemset(dfly_last_hidden.p, 0, dfly_last_hidden.bytes));
+    }
     for (int l = 0; l < 40; ++l)
       windows.emplace_back(RING * 528);
     for (int l : {2, 8, 14, 20})
@@ -1126,6 +1174,12 @@ public:
         auto s = std::make_unique<LiveSlot>();
         for (int l = 0; l < 40; ++l) { s->windows.emplace_back(RING * 528); CK(cudaMemset(s->windows.back().p, 0, s->windows.back().bytes)); }
         for (int l : {2, 8, 14, 20}) s->globals.emplace(l, std::make_unique<Global>(int(cap), l == 20 ? 1 : 2));
+        if (dfly2_enabled) {
+          s->dfly_top.resize(3 * 512 * 4);
+          s->dfly_last_hidden.resize(H * 2);
+          CK(cudaMemset(s->dfly_top.p, 0xff, s->dfly_top.bytes));
+          CK(cudaMemset(s->dfly_last_hidden.p, 0, s->dfly_last_hidden.bytes));
+        }
         live_slots_.push_back(std::move(s));
       }
       if (const char *pc = std::getenv("DS41_PROBE_CONTEXT"); pc && *pc) {   // s0ma change 96
@@ -1156,46 +1210,52 @@ public:
     validate_records(records);
     if (exl3) {
       std::vector<ds41::Record> mtp;
-      for (auto &r : records) if (r.id >= 15360) mtp.push_back(r);
-      // s0ma change 49: DS41_MTP_EXL3=DIR (ds41.sh mtp quantize): the drafter's experts from an EXL3 bank in place of
-      // the native MXFP4 ones. Drafts only change acceptance, never the output distribution.
-      if (const char *d = std::getenv("DS41_MTP_EXL3"); d && *d && std::string(d) != "0") {
-        const std::filesystem::path dir(d);
-        auto q = ds41::load_records((dir / "records-mtp.tsv").string());
-        validate_mtp_records(q, (dir / "receipts.json").string());
-        size_t native = 0, packed = 0;
-        for (auto &r : mtp) native += (size_t(r.bytes) + 4095) / 4096 * 4096;
-        for (auto &r : q) packed += r.bytes;
-        mtp_extra_gib = native > packed ? double(native - packed) / double(size_t(1) << 30) : 0;
-        std::cerr << "DSpark experts EXL3 K" << mtp_bits << " (" << dir.string() << "): " << packed / 1e9
-                  << " GB in place of " << native / 1e9 << " GB of MXFP4; " << mtp_extra_gib << " GiB more expert slots\n";
-        mtp = std::move(q);
-        mtp_exl3 = true;
-        if (const char *cold = std::getenv("DS41_SPARK_COLD"); cold && *cold) {   // s0ma change 81
-          if (!spark_gpu_jobs) throw std::invalid_argument("DS41_SPARK_COLD needs the device-built drafter jobs (DS41_SPARK_GPU_JOBS)");
-          std::stringstream list(cold);
-          std::string item;
-          while (std::getline(list, item, ',')) {
-            if (item.empty()) continue;
-            size_t used = 0;
-            const unsigned long v = std::stoul(item, &used);
-            if (used != item.size() || v < 15360 || v >= 15744) throw std::invalid_argument("DS41_SPARK_COLD: ids 15360..15743");
-            spark_cold.insert(ds41::ExpertId(v));
+      if (!dfly2_enabled) {
+        for (auto &r : records) if (r.id >= 15360) mtp.push_back(r);
+        // s0ma change 49: DS41_MTP_EXL3=DIR (ds41.sh mtp quantize): the drafter's experts from an EXL3 bank in place of
+        // the native MXFP4 ones. Drafts only change acceptance, never the output distribution.
+        if (const char *d = std::getenv("DS41_MTP_EXL3"); d && *d && std::string(d) != "0") {
+          const std::filesystem::path dir(d);
+          auto q = ds41::load_records((dir / "records-mtp.tsv").string());
+          validate_mtp_records(q, (dir / "receipts.json").string());
+          size_t native = 0, packed = 0;
+          for (auto &r : mtp) native += (size_t(r.bytes) + 4095) / 4096 * 4096;
+          for (auto &r : q) packed += r.bytes;
+          mtp_extra_gib = native > packed ? double(native - packed) / double(size_t(1) << 30) : 0;
+          std::cerr << "DSpark experts EXL3 K" << mtp_bits << " (" << dir.string() << "): " << packed / 1e9
+                    << " GB in place of " << native / 1e9 << " GB of MXFP4; " << mtp_extra_gib << " GiB more expert slots\n";
+          mtp = std::move(q);
+          mtp_exl3 = true;
+          if (const char *cold = std::getenv("DS41_SPARK_COLD"); cold && *cold) {   // s0ma change 81
+            if (!spark_gpu_jobs) throw std::invalid_argument("DS41_SPARK_COLD needs the device-built drafter jobs (DS41_SPARK_GPU_JOBS)");
+            std::stringstream list(cold);
+            std::string item;
+            while (std::getline(list, item, ',')) {
+              if (item.empty()) continue;
+              size_t used = 0;
+              const unsigned long v = std::stoul(item, &used);
+              if (used != item.size() || v < 15360 || v >= 15744) throw std::invalid_argument("DS41_SPARK_COLD: ids 15360..15743");
+              spark_cold.insert(ds41::ExpertId(v));
+            }
+            if (spark_cold.size() >= 384) throw std::invalid_argument("DS41_SPARK_COLD: at most 383 experts");
+            size_t freed = 0;
+            for (auto &r : mtp) if (spark_cold.count(r.id)) freed += (size_t(r.bytes) + 4095) / 4096 * 4096;
+            mtp_extra_gib += double(freed) / double(size_t(1) << 30);
+            std::cerr << "DSpark cold experts (DS41_SPARK_COLD): " << spark_cold.size() << " read in place from host memory; "
+                      << double(freed) / double(size_t(1) << 30) << " GiB more expert slots\n";
           }
-          if (spark_cold.size() >= 384) throw std::invalid_argument("DS41_SPARK_COLD: at most 383 experts");
-          size_t freed = 0;
-          for (auto &r : mtp) if (spark_cold.count(r.id)) freed += (size_t(r.bytes) + 4095) / 4096 * 4096;
-          mtp_extra_gib += double(freed) / double(size_t(1) << 30);
-          std::cerr << "DSpark cold experts (DS41_SPARK_COLD): " << spark_cold.size() << " read in place from host memory; "
-                    << double(freed) / double(size_t(1) << 30) << " GiB more expert slots\n";
         }
+      } else {
+        std::cerr << "DFly2 active (DS41_DFLY2_DIR): skipping stock MTP expert store\n";
       }
       records = ds41::load_records(c.exl3_experts);
       validate_k3_records(records, c.exl3_receipts);
       expert_slot_bytes = 0;
       for (auto &r : records) expert_slot_bytes = std::max(expert_slot_bytes, (size_t(r.bytes) + 4095) / 4096 * 4096);
-      make_mtp_store(std::move(mtp));
-      vram_checkpoint("native_after_mtp_store");
+      if (!dfly2_enabled) {
+        make_mtp_store(std::move(mtp));
+        vram_checkpoint("native_after_mtp_store");
+      }
     }
     if(c.prefill)prefill_records=records;
     ds41::OffloadStore::Config ec;
@@ -1217,8 +1277,8 @@ public:
     vram_checkpoint("native_after_store");
     if (!c.placement.empty()) {
       auto placement = ds41::load_placement(c.placement);
-      if (mtp_experts) {
-        // The MTP experts are already pinned in their own store.
+      if (mtp_experts || (exl3 && dfly2_enabled)) {
+        // The MTP experts are already pinned in their own store (or replaced by DFly2).
         auto mtp = [](ds41::ExpertId id) { return id >= 15360; };
         auto &v = placement.vram_pins, &hr = placement.host_residents;
         v.erase(std::remove_if(v.begin(), v.end(), mtp), v.end());
@@ -1515,6 +1575,7 @@ public:
   struct NativeSnapshot : Snapshot {
     std::vector<Device> windows;
     std::map<int, std::pair<Device, Device>> raw;
+    Device dfly_top, dfly_last_hidden;
     std::vector<int> prefix_ids;
   };
   std::shared_ptr<Snapshot> snapshot() override {
@@ -1531,6 +1592,12 @@ public:
       r.first.resize(g->raw_kv.bytes); r.second.resize(g->raw_score.bytes);
       CK(cudaMemcpyAsync(r.first.p, g->raw_kv.p, g->raw_kv.bytes, cudaMemcpyDeviceToDevice, stream));
       CK(cudaMemcpyAsync(r.second.p, g->raw_score.p, g->raw_score.bytes, cudaMemcpyDeviceToDevice, stream));
+    }
+    if (dfly2_enabled) {
+      s->dfly_top.resize(dfly_top.bytes);
+      s->dfly_last_hidden.resize(dfly_last_hidden.bytes);
+      CK(cudaMemcpyAsync(s->dfly_top.p, dfly_top.p, dfly_top.bytes, cudaMemcpyDeviceToDevice, stream));
+      CK(cudaMemcpyAsync(s->dfly_last_hidden.p, dfly_last_hidden.p, dfly_last_hidden.bytes, cudaMemcpyDeviceToDevice, stream));
     }
     s->prefix_ids = prefix.ids();
     CK(cudaStreamSynchronize(stream));
@@ -1552,6 +1619,10 @@ public:
       CK(cudaMemcpyAsync(g->raw_kv.p, r.first.p, g->raw_kv.bytes, cudaMemcpyDeviceToDevice, stream));
       CK(cudaMemcpyAsync(g->raw_score.p, r.second.p, g->raw_score.bytes, cudaMemcpyDeviceToDevice, stream));
     }
+    if (dfly2_enabled && s->dfly_top.bytes == dfly_top.bytes && s->dfly_last_hidden.bytes == dfly_last_hidden.bytes) {
+      CK(cudaMemcpyAsync(dfly_top.p, s->dfly_top.p, dfly_top.bytes, cudaMemcpyDeviceToDevice, stream));
+      CK(cudaMemcpyAsync(dfly_last_hidden.p, s->dfly_last_hidden.p, dfly_last_hidden.bytes, cudaMemcpyDeviceToDevice, stream));
+    }
     committed = s->position;
     gate_rows.clear();
     for (auto &ticket : prefetch_tickets) experts->cancel(ticket);
@@ -1569,6 +1640,7 @@ public:
   struct ConversationState : Snapshot {
     std::vector<std::vector<uint8_t>> windows;
     std::map<int, std::array<std::vector<uint8_t>, 4>> globals;   // raw_kv, raw_score, kv, key
+    std::vector<uint8_t> dfly_top, dfly_last_hidden;
     std::vector<int64_t> hash;
     std::vector<int> prefix_ids;
   };
@@ -1590,6 +1662,10 @@ public:
       down(r[1], g->raw_score.p, g->raw_score.bytes);
       down(r[2], g->kv.p, entries * 288);
       down(r[3], g->key.p, entries * 68);
+    }
+    if (dfly2_enabled) {
+      down(s->dfly_top, dfly_top.p, dfly_top.bytes);
+      down(s->dfly_last_hidden, dfly_last_hidden.p, dfly_last_hidden.bytes);
     }
     s->hash = hash.history();
     s->prefix_ids = prefix.ids();
@@ -1621,6 +1697,12 @@ public:
         if (!r[2].empty()) CK(cudaMemcpyAsync(g->kv.p, r[2].data(), r[2].size(), cudaMemcpyHostToDevice, stream));
         if (!r[3].empty()) CK(cudaMemcpyAsync(g->key.p, r[3].data(), r[3].size(), cudaMemcpyHostToDevice, stream));
       }
+      if (dfly2_enabled) {
+        if (s->dfly_top.size() != dfly_top.bytes || s->dfly_last_hidden.size() != dfly_last_hidden.bytes)
+          throw std::invalid_argument("load_conversation: missing DFly2 state");
+        CK(cudaMemcpyAsync(dfly_top.p, s->dfly_top.data(), dfly_top.bytes, cudaMemcpyHostToDevice, stream));
+        CK(cudaMemcpyAsync(dfly_last_hidden.p, s->dfly_last_hidden.data(), dfly_last_hidden.bytes, cudaMemcpyHostToDevice, stream));
+      }
       committed = s->position;
       gate_rows.clear();
       for (auto &ticket : prefetch_tickets) experts->cancel(ticket);
@@ -1640,7 +1722,7 @@ public:
     if (!s) return false;
     auto u64 = [&](uint64_t v) { out.write(reinterpret_cast<const char *>(&v), 8); };
     auto bytes = [&](const void *p, size_t n) { u64(n); if (n) out.write(static_cast<const char *>(p), std::streamsize(n)); };
-    out.write("DS41NCV1", 8);
+    out.write(dfly2_enabled ? "DS41NCV2" : "DS41NCV1", 8);
     u64(uint64_t(s->position));
     u64(s->windows.size());
     for (auto &w : s->windows) bytes(w.data(), w.size());
@@ -1648,6 +1730,10 @@ public:
     for (auto &[l, r] : s->globals) { u64(uint64_t(l)); for (auto &v : r) bytes(v.data(), v.size()); }
     bytes(s->hash.data(), s->hash.size() * 8);
     bytes(s->prefix_ids.data(), s->prefix_ids.size() * 4);
+    if (dfly2_enabled) {
+      bytes(s->dfly_top.data(), s->dfly_top.size());
+      bytes(s->dfly_last_hidden.data(), s->dfly_last_hidden.size());
+    }
     return bool(out);
   }
   std::shared_ptr<Snapshot> read_conversation(std::istream &in) const override {
@@ -1662,7 +1748,9 @@ public:
     };
     char magic[8];
     in.read(magic, 8);
-    if (!in || std::memcmp(magic, "DS41NCV1", 8)) return fail("not a native conversation");
+    const bool v2 = in && std::memcmp(magic, "DS41NCV2", 8) == 0;
+    const bool v1 = in && std::memcmp(magic, "DS41NCV1", 8) == 0;
+    if ((!v1 && !v2) || (dfly2_enabled != v2)) return fail("not a compatible native conversation");
     auto s = std::make_shared<ConversationState>();
     s->position = int64_t(u64());
     if (s->position < 1 || s->position > config.max_context) return fail("position");
@@ -1698,6 +1786,13 @@ public:
     s->prefix_ids.resize(size_t(s->position));
     std::memcpy(s->prefix_ids.data(), raw.data(), raw.size());
     for (int id : s->prefix_ids) if (id < 0 || id >= V) return fail("committed id");
+    if (v2) {
+      bytes(s->dfly_top, dfly_top.bytes);
+      bytes(s->dfly_last_hidden, dfly_last_hidden.bytes);
+      if (s->dfly_top.size() != dfly_top.bytes || s->dfly_last_hidden.size() != dfly_last_hidden.bytes)
+        return fail("DFly2 state size");
+      s->host_bytes += s->dfly_top.size() + s->dfly_last_hidden.size();
+    }
     s->host_bytes += s->hash.size() * 8 + s->prefix_ids.size() * 4;
     return s;
   }
@@ -1714,6 +1809,10 @@ public:
     capture_begin = 0;
     for (auto &w : windows)
       CK(cudaMemsetAsync(w.p, 0, w.bytes, stream));
+    if (dfly2_enabled) {
+      CK(cudaMemsetAsync(dfly_top.p, 0xff, dfly_top.bytes, stream));
+      CK(cudaMemsetAsync(dfly_last_hidden.p, 0, dfly_last_hidden.bytes, stream));
+    }
     // Position-addressed global bytes need no clearing. Visibility masks and
     // completed compression groups prevent any future record from being read.
     CK(cudaStreamSynchronize(stream));
@@ -1742,6 +1841,10 @@ public:
         hotpath::swap_bytes(g->raw_score.p, p.raw_score.p, g->raw_score.bytes, stream);
         hotpath::swap_bytes(g->kv.p, p.kv.p, n * 288, stream);
         hotpath::swap_bytes(g->key.p, p.key.p, n * 68, stream);
+      }
+      if (dfly2_enabled) {
+        hotpath::swap_bytes(dfly_top.p, S.dfly_top.p, dfly_top.bytes, stream);
+        hotpath::swap_bytes(dfly_last_hidden.p, S.dfly_last_hidden.p, dfly_last_hidden.bytes, stream);
       }
       CK(cudaGetLastError());
       std::vector<int64_t> h = hash.history();
@@ -1823,6 +1926,15 @@ public:
         const int64_t begin = committed;
         prefix.commit(G.tokens, accepted);
         committed += int64_t(accepted);
+        if (accepted && dfly2_enabled) {
+          const size_t last = size_t(multi.row0[g]) + accepted - 1;
+          for (int s = 0; s < 3; ++s)
+            CK(cudaMemcpyAsync(dfly_top.as<char>(size_t(s) * 512 * 4),
+                               dfly_pending_top.as<char>((size_t(s) * 6 + last) * 512 * 4),
+                               512 * 4, cudaMemcpyDeviceToDevice, stream));
+          CK(cudaMemcpyAsync(dfly_last_hidden.p, dfly_pending_hidden.as<char>(last * H * 2),
+                             H * 2, cudaMemcpyDeviceToDevice, stream));
+        }
         if (accepted && capture_sink) {
           capture_begin = begin; capture_rows = int(G.tokens.size()); capture_committed = int(accepted);
           capture_row0 = multi.row0[g];
@@ -1900,6 +2012,22 @@ public:
     rows = vlogits_rows;
     return vlogits_rows ? static_cast<const float *>(vlogits.p) : nullptr;
   }
+  bool dfly2_state(Dfly2TargetState &out) const override {
+    if (!dfly2_enabled) return false;
+    out.committed = committed;
+    out.window[0] = windows[28].p;
+    out.window[1] = windows[32].p;
+    out.window[2] = windows[36].p;
+    out.window_capacity = RING;
+    const auto &g20 = *globals.at(20);
+    out.global_kv = g20.kv.p;
+    out.global_capacity = g20.capacity;
+    for (int s = 0; s < 3; ++s) out.top[s] = dfly_top.as<int32_t>(size_t(s) * 512 * 4);
+    out.last_hidden = dfly_last_hidden.p;
+    out.rope_compressed = rope.as<float>(size_t(config.max_context) * 64 * 4);
+    out.rope_rows = config.max_context;
+    return true;
+  }
   void commit(size_t accepted) override {
     if (poisoned)
       throw std::runtime_error("native forward/store poisoned; restart ds41d");
@@ -1910,6 +2038,15 @@ public:
     committed += accepted;
     capture_committed = int(accepted);
     pending = 0;
+    if (accepted && dfly2_enabled) {
+      const size_t last = accepted - 1;
+      for (int s = 0; s < 3; ++s)
+        CK(cudaMemcpyAsync(dfly_top.as<char>(size_t(s) * 512 * 4),
+                           dfly_pending_top.as<char>((size_t(s) * 6 + last) * 512 * 4),
+                           512 * 4, cudaMemcpyDeviceToDevice, stream));
+      CK(cudaMemcpyAsync(dfly_last_hidden.p, dfly_pending_hidden.as<char>(last * H * 2),
+                         H * 2, cudaMemcpyDeviceToDevice, stream));
+    }
     if (accepted && capture_sink) {
       try {
         auto view = captures();
@@ -2913,6 +3050,7 @@ private:
   }
   void linear(const std::string &prefix, const void *in, void *out, int n,
               int k) {
+    LoraAfter lora_after{this, prefix, in, out, 1};
     if (dense_linear(prefix, in, out, 1)) return;   // s0ma change 34
     auto &weight = w(prefix + ".weight");
     if (weight.shape != std::vector<uint64_t>({uint64_t(n), uint64_t(k)}))
@@ -3101,6 +3239,12 @@ private:
       } else
         CK(ds41_attn_topk(scores.p, visible.as<int32_t>(), top.as<int32_t>(), 1,
                           n, k, top_scratch.p, stream));
+      if (dfly2_enabled && (l == 28 || l == 32 || l == 36)) {
+        const int s = (l - 28) / 4;
+        char *dst = dfly_pending_top.as<char>((size_t(s) * 6 + size_t(capture_slot)) * 512 * 4);
+        CK(cudaMemsetAsync(dst, 0xff, 512 * 4, stream));
+        if (k > 0) CK(cudaMemcpyAsync(dst, top.p, size_t(k) * 4, cudaMemcpyDeviceToDevice, stream));
+      }
       shared_topk = k;
     } else if (index)
       shared_topk = 0;
@@ -3295,6 +3439,7 @@ private:
         });
         dump(pos, l, "ffn_input", x, H);
         moe(l);
+        memory_add(l, x.p, y.p, 1);
         dump(pos, l, "ffn_output", y, H);
         CK(ds41_dense_hc_post(y.p, h.p, post.as<float>(), comb.as<float>(),
                               next_h.p, 1, H, stream));
@@ -3306,6 +3451,9 @@ private:
     phase("head", [&] {
       CK(ds41_dense_hc_pre(h.p, pre.as<float>(), x.p, 1, H, stream));
       norm("norm", x.p, x.p, H);
+      if (dfly2_enabled)
+        CK(cudaMemcpyAsync(dfly_pending_hidden.as<char>(size_t(capture_slot) * H * 2),
+                           x.p, H * 2, cudaMemcpyDeviceToDevice, stream));
       bf16_float(x.p, f32.as<float>(), H, stream);
       if (sero_head(x.p, logits.p, 1, stream)) {}   // s0ma change 43
       else if (fused_head) fused_head_logits(f32.p, logits.p, 1);

@@ -357,6 +357,53 @@ def cold_gib(env):
     return 0.1 if env.get('DS41_SPARK_COLD') else 0.0
 
 
+def adapter_gib(env):
+    """VRAM for a memory/LoRA adapter (DS41_MEMORY_ADAPTER): safetensors size + 0.6 GiB runtime scratch (min 1.0 GiB),
+    taken from the expert slots so prefill and Spark keep their free VRAM headroom."""
+    p = (env.get('DS41_MEMORY_ADAPTER') or '').strip()
+    if not p:
+        return 0.0
+    st = Path(f'{p}.safetensors')
+    sz = st.stat().st_size / (1024 ** 3) if st.exists() else 0.4
+    return round(max(1.0, sz + 0.6), 2)
+
+
+def dfly2_exl3_dir(env):
+    """Return the DFly2 EXL3 bank path if active (DS41_DFLY2_EXL3=DIR, or auto-detected models/dfly2-b6-exl3)."""
+    d = (env.get('DS41_DFLY2_DIR') or '').strip()
+    if not d or d == '0':
+        return None
+    ex = (env.get('DS41_DFLY2_EXL3') or '').strip()
+    if ex == '0':
+        return None
+    p = Path(ex) if ex else (ROOT / 'models' / 'dfly2-b6-exl3')
+    if (p / 'receipts.json').exists() and (p / 'dense.json').exists() and (p / 'bank-2.bin').exists():
+        return p
+    return None
+
+
+def dfly2_gib(env):
+    """Net extra VRAM for a DFly2 drafter (DS41_DFLY2_DIR) relative to the native MXFP4 MTP baseline (~7.72 GiB
+    skipped when DFly2 is active), plus ~1.35-1.45 GiB so free VRAM matches stock Sero's decode/prefill headroom.
+    Can be negative when DFly2 is EXL3-quantized (~3.6 GiB vs 7.72 GiB), giving the freed GiB back to target slots."""
+    d = (env.get('DS41_DFLY2_DIR') or '').strip()
+    if not d or d == '0':
+        return 0.0
+    ex = dfly2_exl3_dir(env)
+    if ex is not None:
+        try:
+            sz = (sum((ex / fn).stat().st_size for fn in ('dense.bin', 'bank-0.bin', 'bank-1.bin', 'bank-2.bin'))
+                  + 20 * 1024 * 1024) / (1024 ** 3)
+        except OSError:
+            sz = 3.60
+        return round(sz - 7.72 + 0.80, 2)
+    try:
+        sz = sum(f.stat().st_size for f in Path(d).glob('*.safetensors')) / (1024 ** 3)
+    except OSError:
+        sz = 8.25
+    return round(max(1.0, sz - 7.72 + 1.35), 2)
+
+
 def environment(cfg, render=True):
     dist = Path(cfg['build']) / 'dist'
     env = {k: v for k, v in os.environ.items() if not k.startswith(('DS41_', 'CUFILE_'))}
@@ -364,6 +411,8 @@ def environment(cfg, render=True):
     env.update(ENGINE_ENV)
     if config_reserve_gib(cfg):   # s0ma change 112: serving beside the embedder on the GPU; a lab --env still wins
         env.setdefault('DS41_VRAM_RESERVE_GIB', f'{config_reserve_gib(cfg):.2f}')
+    if cfg.get('memory_adapter'):
+        env.setdefault('DS41_MEMORY_ADAPTER', str(cfg['memory_adapter']))
     if cfg.get('experts') in ('k2', 'mixed', 'sero'):
         env.update(K2_ENV)
     if cfg.get('experts') == 'sero':
@@ -379,11 +428,17 @@ def environment(cfg, render=True):
         # slots. Seed 21 at a 46 GiB tier: 37.29 -> 38.65 tok/s with K3 (drafter 6,892 -> 4,882 MiB, NVMe misses -6.1%,
         # acceptance 0.727 -> 0.735), 40.59 with K2 (3,262 MiB, misses -10.6%, acceptance 0.757). A lab
         # --env DS41_MTP_EXL3=0 (native MXFP4 drafter) or =DIR still wins
-        for k in (2, 3):
-            mtp = ROOT / 'models' / f'mtp-k{k}'
-            if (mtp / 'records-mtp.tsv').exists() and (mtp / 'receipts.json').exists():
-                env.setdefault('DS41_MTP_EXL3', str(mtp))
-                break
+        dfly2_on = bool((env.get('DS41_DFLY2_DIR') or '').strip()) and env.get('DS41_DFLY2_DIR') != '0'
+        if dfly2_on:
+            ex = dfly2_exl3_dir(env)
+            if ex is not None:
+                env.setdefault('DS41_DFLY2_EXL3', str(ex))
+        else:
+            for k in (2, 3):
+                mtp = ROOT / 'models' / f'mtp-k{k}'
+                if (mtp / 'records-mtp.tsv').exists() and (mtp / 'receipts.json').exists():
+                    env.setdefault('DS41_MTP_EXL3', str(mtp))
+                    break
         # s0ma change 106: CUDA graphs for the fixed groups (change 100) with programmatic dependent launch. Measured
         # 2026-11-04, Sero, two seeds: verify 26.85 -> 26.3-26.4 ms a step in all four graph runs, 79.1-79.6 tok/s
         # against 77.8-80.2 plain; first token as plain once change 103 kept the prompts' VRAM (1.116 s). lab
@@ -396,7 +451,7 @@ def environment(cfg, render=True):
         # (route counts): 0 of 28,800 drafter routes reach them. Sero, two seeds: 80.93 tok/s against 77.8-80.2 plain,
         # verify 26.85 -> 26.4 ms a step, acceptance 0.755. Needs the EXL3 drafter bank. A lab --env DS41_SPARK_COLD=0
         # turns it off
-        if env.get('DS41_MTP_EXL3', '0') not in ('', '0'):
+        if not dfly2_on and env.get('DS41_MTP_EXL3', '0') not in ('', '0'):
             env.setdefault('DS41_SPARK_COLD', SPARK_STARVED)
         if env.get('DS41_SPARK_COLD') == '0':   # s0ma change 107: a lab --env DS41_SPARK_COLD=0 turns it off
             env.pop('DS41_SPARK_COLD')
@@ -471,7 +526,7 @@ def environment(cfg, render=True):
         # s0ma change 91: the parked conversations' arenas come out of these slots, so prefill keeps the free VRAM it
         # had (1 GiB less free pushed 8K prompts into two segments, change 25)
         extra = float(SERO_EXTRA_GIB if cfg['max_context'] <= SERO_MAX_CONTEXT else SERO_EXTRA_GIB_1M)
-        extra = extra - parked_gib(cfg, env) - patch_gib(env) - graphs_gib(env) - cold_gib(env) - reserve_gib(env)
+        extra = extra - parked_gib(cfg, env) - patch_gib(env) - graphs_gib(env) - cold_gib(env) - reserve_gib(env) - adapter_gib(env) - dfly2_gib(env)
         # s0ma change 115: below zero (the embedder's reserve at a 1M context) ds41d takes the rest from the slots Sero's
         # dense set and the drafter gave back; clamped to zero it came out of free VRAM, and at 1M there is none: OOM
         if extra < 0:
@@ -535,6 +590,9 @@ def conversations_tag(cfg, env):
             parts.append(f'{k}={env[k]}')
             if str(env[k]).startswith('/'):
                 parts.append(stamp(env[k]))
+                for ext in ('.safetensors', '.json'):
+                    if Path(f'{env[k]}{ext}').exists():
+                        parts.append(stamp(f'{env[k]}{ext}'))
     return hashlib.sha256('\n'.join(p for p in parts if p).encode()).hexdigest()
 
 

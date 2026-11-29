@@ -22,6 +22,7 @@ void btrace(int64_t pos,int m,int layer,const char *tag,const Device &data,int s
 }
 void blinear(const std::string &prefix, const void *in, void *out,
              int n, int k, int m, bool quant_ready=false) {
+  LoraAfter lora_after{this, prefix, in, out, m};
   if (dense_linear(prefix, in, out, m)) return;   // s0ma change 34: Sero's EXL3 tensor
   auto &weight = w(prefix + ".weight");
   if(weight.shape != std::vector<uint64_t>({uint64_t(n),uint64_t(k)}))
@@ -103,7 +104,7 @@ void brope(Device &data, int heads, int dim, int l, int64_t pos, int m,
 // s0ma change 91: the attention core (RoPE, KV ring and global stores, indexer, gather, sparse attention) and the
 // output projection apart, so a multi-conversation step runs the core per conversation and the projection once
 void battention(int l, int64_t pos, int m) {
-  battention_core(l,pos,m);
+  battention_core(l,pos,m,lane_b_active?1:0);
   battention_output(l,m);
 }
 void battention_output(int l,int m) {
@@ -120,7 +121,7 @@ void battention_output(int l,int m) {
     blinear(p+".wo_b",wo.p,y.p,H,8192,m);
   });
 }
-void battention_core(int l, int64_t pos, int m) {
+void battention_core(int l, int64_t pos, int m, int dfly_r0 = 0) {
   std::string p = "layers." + std::to_string(l) + ".attn";
   brope(q,64,512,l,pos,m);
   if(fused) CK(fused->rms_rope(kv.p,w(p+".kv_norm.weight").data.p,kv.p,
@@ -201,6 +202,16 @@ void battention_core(int l, int64_t pos, int m) {
       CK(ds41_attn_topk(scores.p,visible.as<int32_t>(),top.as<int32_t>(),
           m,scan,k,top_scratch.p,stream));
     }
+    if(dfly2_enabled && (l==28 || l==32 || l==36)) {
+      const int s=(l-28)/4;
+      char *dst=dfly_pending_top.as<char>((size_t(s)*6+size_t(dfly_r0))*512*4);
+      if(k==512) {
+        CK(cudaMemcpyAsync(dst,top.p,size_t(m)*512*4,cudaMemcpyDeviceToDevice,stream));
+      } else {
+        CK(cudaMemsetAsync(dst,0xff,size_t(m)*512*4,stream));
+        if(k>0) CK(cudaMemcpy2DAsync(dst,512*4,top.p,size_t(k)*4,size_t(k)*4,size_t(m),cudaMemcpyDeviceToDevice,stream));
+      }
+    }
   }
   Global *g=owner<0?nullptr:globals.at(owner).get();
   CK(ds41_attn_gather_at(windows[l].p,RING,g?g->kv.p:nullptr,g?g->capacity:0,
@@ -243,7 +254,7 @@ void battention_multi(int l) {
     const int r0=multi.row0[g], m=int(multi.groups[g].tokens.size());
     RowView vq(q,size_t(r0)*64*512*2), vkv(kv,size_t(r0)*512*2), vx(x,size_t(r0)*H*2),
         vqa(qa,size_t(r0)*1280*2), vo(o,size_t(r0)*64*512*2);
-    multi_set(g,[&]{ with_slot(multi.groups[g].slot,[&]{ battention_core(l,multi.pos[g],m); }); });
+    multi_set(g,[&]{ with_slot(multi.groups[g].slot,[&]{ battention_core(l,multi.pos[g],m,r0); }); });
   }
   battention_output(l,multi.rows);
 }
@@ -686,6 +697,7 @@ void batch_back(int l,BatchLane &lane) {
     bmoe(l,lane.m);
     if(h1_cuts!=cuts) lane.m=h1_last_m;   // s0ma change 47 (H1): the step goes on with rows 0..m'-1
     const int m=lane.m;
+    memory_add(l,x.p,y.p,m);   // the name adapter
     btrace(lane.pos,m,l,"ffn_output",y,H);
     CK(ds41_dense_hc_post(y.p,h.p,post.as<float>(),comb.as<float>(),next_h.p,m,H,stream));
     std::swap(h,next_h); std::swap(pre,ffn_pre);
@@ -706,6 +718,8 @@ void batch_head(BatchLane &lane,int row) {
       bnorm("norm",x.p,x.p,H,m);
       bf16_float(x.p,f32.as<float>(),m*H,stream);
     }
+    if(dfly2_enabled)
+      CK(cudaMemcpyAsync(dfly_pending_hidden.as<char>(size_t(row)*H*2),x.p,size_t(m)*H*2,cudaMemcpyDeviceToDevice,stream));
     if(sero_head(x.p,logits.p,m,stream)) {}   // s0ma change 43: Sero's K4 head
     else if(fused_head) fused_head_logits(f32.p,logits.p,m);
     else blinear("head",f32.p,logits.p,V,H,m);

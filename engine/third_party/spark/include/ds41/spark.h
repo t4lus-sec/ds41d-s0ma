@@ -56,6 +56,10 @@ int ds41_spark_create(const ds41_spark_config*, ds41_spark**);
 void ds41_spark_destroy(ds41_spark*);
 const char *ds41_spark_error(void);
 int ds41_spark_bind(ds41_spark*, const char *official_name, ds41_spark_tensor);
+/* s0ma change 157: official_name (bound BF16 in place of a checkpoint FP8 weight, DS41_SPARK_PATCH) keeps FP8
+ * activations: its linear rounds the input as ds41_dense_quant does (E4M3, groups of 128, UE8M0 scales), back to
+ * BF16 exactly, before the BF16 GEMM, as the FP8 path and drafter_train.py's linear() do. */
+int ds41_spark_mark_act_quant(ds41_spark*, const char *official_name);
 /* Ingest committed target captures [rows,15360] BF16 at absolute positions.
  * Calls must be contiguous after reset. Only committed captures may be passed.
  * rows1..8. For long seed use seed_projected, preserving official full-M norm.

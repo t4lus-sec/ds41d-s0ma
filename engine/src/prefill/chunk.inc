@@ -43,6 +43,7 @@ size_t prefill_fp8_elements() const {
   return best;
 }
 void clinear(const std::string& name,const void* input,void* output,int n,int k,int rows) {
+  LoraAfter lora_after{this,name,input,output,rows};
   if(dense_linear(name,input,output,rows))return;   // s0ma change 34: Sero's EXL3 tensor
   auto &c=*prefill_chunk;auto &weight=w(name+".weight");
   if(weight.shape!=std::vector<uint64_t>({uint64_t(n),uint64_t(k)}))throw std::runtime_error("prefill chunk linear shape: "+name);
@@ -240,6 +241,7 @@ void cshared(int l,int64_t first,int rows) {
   clinear(p+".w2",c.sa.p,c.shared.p,H,I,rows);
   CK(ds41::reduce_experts(pf.routed.as<Bf16>(base*6*H*2),pf.ids.as<int32_t>(base*6*4),
       c.shared.as<Bf16>(),c.y.as<Bf16>(),rows,6,H,stream));
+  memory_add(l,pf.ffn_input.as<char>(base*H*2),c.y.p,rows);   // the name adapter
   CK(ds41_dense_hc_post(c.y.p,pf.hidden.as<char>(base*HC*H*2),pf.ffn_post.as<float>(base*4*4),
       pf.ffn_comb.as<float>(base*16*4),c.h.p,rows,H,stream));
   pcopy(pf.hidden.as<char>(base*HC*H*2),c.h.p,size_t(rows)*HC*H*2);

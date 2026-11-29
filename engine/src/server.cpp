@@ -1083,18 +1083,24 @@ public:
         }
         if (verb == "train_capture" && !train_capture_dir())   // s0ma change 99: lab only
           throw std::invalid_argument("train_capture needs DS41_TRAIN_CAPTURE_DIR (ds41.sh lab drafter capture)");
-        if (verb != "submit" && verb != "score" && verb != "train_capture")
+        if (verb != "submit" && verb != "score" && verb != "score_batch" && verb != "train_capture")
           throw std::invalid_argument("unknown op");
         J.verb = verb;
         J.op = op;
-        J.ids = token_ids(op.at("token_ids"), model->vocab());
-        J.prompt = int(J.ids.size());
-        if (J.prompt > context)
-          throw std::invalid_argument("prompt exceeds max_context");
-        J.images = image_spans(op, J.ids);
-        J.keys = position_keys(J.ids, J.images);
-        if (!J.images.empty() && (verb == "score" || verb == "train_capture"))
-          throw std::invalid_argument("unsupported: score requests with images");
+        if (verb == "score_batch") {
+          if (!op.contains("items") || !op.at("items").is_array() || op.at("items").empty())
+            throw std::invalid_argument("score_batch requires non-empty items array");
+          J.prompt = 0;
+        } else {
+          J.ids = token_ids(op.at("token_ids"), model->vocab());
+          J.prompt = int(J.ids.size());
+          if (J.prompt > context)
+            throw std::invalid_argument("prompt exceeds max_context");
+          J.images = image_spans(op, J.ids);
+          J.keys = position_keys(J.ids, J.images);
+          if (!J.images.empty() && (verb == "score" || verb == "train_capture"))
+            throw std::invalid_argument("unsupported: score requests with images");
+        }
         J.draft_mode = op.value("draft", std::string("auto"));
         if (J.draft_mode != "off" && J.draft_mode != "auto" && J.draft_mode != "on")
           throw std::invalid_argument(
@@ -1339,6 +1345,11 @@ public:
       { std::lock_guard<std::mutex> l(sched_m); queue.erase(std::find(queue.begin(), queue.end(), j)); }
       if (j->verb == "score") {
         run_score(*j);
+        release(*j);
+        return;
+      }
+      if (j->verb == "score_batch") {
+        run_score_batch(*j);
         release(*j);
         return;
       }
@@ -2314,7 +2325,78 @@ public:
     return v;
   }
   static bool train_capture_dir() { return !train_capture_dir_path().empty(); }
-  static bool alone(const Job &j) { return j.verb == "score" || j.verb == "train_capture"; }
+  static bool alone(const Job &j) { return j.verb == "score" || j.verb == "score_batch" || j.verb == "train_capture"; }
+  static std::string b64_encode(const void *data, size_t len) {
+    static constexpr char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const auto *p = static_cast<const uint8_t *>(data);
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+      uint32_t v = uint32_t(p[i]) << 16;
+      if (i + 1 < len) v |= uint32_t(p[i + 1]) << 8;
+      if (i + 2 < len) v |= uint32_t(p[i + 2]);
+      out.push_back(T[(v >> 18) & 63]);
+      out.push_back(T[(v >> 12) & 63]);
+      out.push_back(i + 1 < len ? T[(v >> 6) & 63] : '=');
+      out.push_back(i + 2 < len ? T[v & 63] : '=');
+    }
+    return out;
+  }
+  void run_score_batch(Job &J) {
+    auto cancelled = [&] { return this->cancelled(J); };
+    const Json &op = J.op;
+    ++active;
+    struct Done { std::atomic<int> &a; ~Done() { --a; } } done{active};
+    try {
+      const int top = integer(op, "top", 32, 1, std::min(1024, model->vocab()));
+      const int cache_prefix = integer(op, "cache_prefix_len", 0, 0, context);
+      const auto &raw_items = op.at("items");
+      std::vector<Forward::ScoreItem> items;
+      items.reserve(raw_items.size());
+      for (const auto &it : raw_items) {
+        if (!it.is_object()) throw std::invalid_argument("score_batch: item must be an object");
+        Forward::ScoreItem si;
+        si.ids = token_ids(it.at("token_ids"), model->vocab());
+        if (int(si.ids.size()) > context) throw std::invalid_argument("score_batch: prompt exceeds max_context");
+        si.score_from = integer(it, "score_from", 0, 0, int(si.ids.size()) - 1);
+        items.push_back(std::move(si));
+      }
+      prefix = {};
+      for (auto &P : parked) P.prefix = {};
+      ++model_epoch;
+      PrefillOptions options;
+      options.dense_batch_rows = prefill_dense_batch;
+      const double t0 = now();
+      auto outs = model->score_batch(items, top, cache_prefix, options);
+      const double elapsed_ms = (now() - t0) * 1000.0;
+      prefix = {};
+      for (auto &P : parked) P.prefix = {};
+      ++model_epoch;
+      bool sent = true;
+      for (size_t idx = 0; idx < outs.size() && !cancelled(); ++idx) {
+        const auto &o = outs[idx];
+        Json event = {
+            {"type", "score_item"},
+            {"index", idx},
+            {"score_from", o.score_from},
+            {"rows", o.rows},
+            {"top", top},
+            {"top_ids_b64", b64_encode(o.top_ids.data(), o.top_ids.size() * 4)},
+            {"top_lp_b64", b64_encode(o.top_lp.data(), o.top_lp.size() * 4)},
+            {"next_lp_b64", b64_encode(o.next_lp.data(), o.next_lp.size() * 4)},
+        };
+        if (!send_json(J.fd, event, cancelled)) { sent = false; break; }
+      }
+      Json stats = {{"elapsed_ms", elapsed_ms}, {"items", outs.size()}, {"cache_prefix_len", cache_prefix}};
+      finish(J, (cancelled() || !sent) ? "cancelled" : "stop", nullptr, stats);
+    } catch (const std::exception &e) {
+      prefix = {};
+      for (auto &P : parked) P.prefix = {};
+      ++model_epoch;
+      try { model->reset(); } catch (...) {}
+      fail(J, e.what());
+    }
+  }
   void run_train_capture(Job &J) {
     ++active;
     struct Done { std::atomic<int> &a; ~Done() { --a; } } done{active};

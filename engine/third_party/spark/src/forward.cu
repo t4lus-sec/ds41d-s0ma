@@ -17,6 +17,7 @@
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
 #include <map>
+#include <set>
 #include <string>
 #include <stdexcept>
 #include <utility>
@@ -70,6 +71,9 @@ __global__ void rms_seed(const bf16*x,const bf16*w,bf16*y,int K,int width){DS41_
 struct ds41_spark{
  ds41_spark_config c;cudaStream_t stream;cublasHandle_t blas;int64_t committed=0;bool drafted=false;bool poisoned=false;bool capture=false;
  std::map<std::string,ds41_spark_tensor>w;
+ // s0ma change 157: BF16 patch weights that stand in for FP8 ones (their linears keep FP8 activations), and the
+ // rounded input's scratch (rows <= 8, k <= H)
+ std::set<std::string>aqw;Buf aqx{8*H*2};
  // s0ma change 140: the fused hyper-connection site's scratch (DS41_SPARK_HC_FUSED=1); its count starts at zero and every
  // launch leaves it there
  Buf hcf_part{ds41_dense_hc_fused_floats(H)*4},hcf_count{4};bool hcf_zeroed=false;
@@ -89,6 +93,10 @@ struct ds41_spark{
  void debug(const std::string&name,const void*data,size_t bytes){if(!capture)return;auto it=w.find("debug."+name);if(it!=w.end()){auto&t=it->second;size_t element=t.dtype==DS41_SPARK_F32?4:t.dtype==DS41_SPARK_BF16?2:1;if(bytes>size_t(t.rows)*t.cols*element)throw std::invalid_argument("debug buffer too small "+name);CK(cudaMemcpyAsync((void*)t.data,data,bytes,cudaMemcpyDeviceToDevice,stream));}}
  void linear(const std::string&p,const void*in,void*out,int m,int n,int k){const auto&t=weight(p+".weight");if(t.rows!=n||t.cols!=k)throw std::runtime_error("shape "+p);debug(p+".input",in,size_t(m)*k*(t.dtype==DS41_SPARK_F32?4:2));
   if(t.dtype==DS41_SPARK_FP8){CK(ds41_dense_quant(in,aq.p,as.p,m,k,stream));CK(ds41_dense_fp8(aq.p,as.p,t.data,ptr(p+".scale"),out,m,n,k,-1,stream));}
+  else if(t.dtype==DS41_SPARK_BF16&&aqw.count(p+".weight")){   // s0ma change 157
+   if(m>8||k>H)throw std::runtime_error("act-quant patch scratch "+p);
+   CK(ds41_dense_quant(in,aq.p,as.p,m,k,stream));CK(ds41_dense_roundtrip(aq.p,as.p,aqx.p,m,k,stream));
+   CK(ds41_dense_cublas(blas,aqx.p,t.data,out,m,n,k,0,1,stream));}
   else CK(ds41_dense_cublas(blas,in,t.data,out,m,n,k,t.dtype==DS41_SPARK_F32,1,stream));debug(p+".output",out,size_t(m)*n*(t.dtype==DS41_SPARK_F32?4:2));
  }
  void norm(const std::string&p,const void*in,void*out,int m,int k){debug(p+".input",in,size_t(m)*k*2);CK(ds41_dense_rms(in,ptr(p+".weight"),out,m,k,1e-20f,stream));debug(p+".output",out,size_t(m)*k*2);}
@@ -204,6 +212,7 @@ struct ds41_spark{
 #define SPARK_CATCH catch(const std::exception&e){spark_error=e.what();return -1;}
 extern "C" int ds41_spark_create(const ds41_spark_config*c,ds41_spark**out){SPARK_TRY{if(!c||!out||c->abi_version!=1||!c->blas_handle)throw std::invalid_argument("config ABI/handle");*out=nullptr;*out=new ds41_spark(*c);return 0;}SPARK_CATCH}
 extern "C" void ds41_spark_destroy(ds41_spark*s){if(s){cudaStreamSynchronize(s->stream);delete s;}}
+extern "C" int ds41_spark_mark_act_quant(ds41_spark*s,const char*n){SPARK_TRY{if(!s||!n)throw std::invalid_argument("act-quant mark");auto it=s->w.find(n);if(it==s->w.end()||it->second.dtype!=DS41_SPARK_BF16)throw std::invalid_argument(std::string("act-quant mark needs a bound BF16 weight: ")+n);s->aqw.insert(n);return 0;}SPARK_CATCH}   // s0ma change 157
 extern "C" int ds41_spark_bind(ds41_spark*s,const char*n,ds41_spark_tensor t){SPARK_TRY{if(!s||!n||!t.data||t.rows<1||t.cols<1||t.dtype<0||t.dtype>3)throw std::invalid_argument("binding");std::string name=n;auto ends=[&](const std::string&suffix){return name.size()>=suffix.size()&&name.compare(name.size()-suffix.size(),suffix.size(),suffix)==0;};bool f32=name=="head.weight"||ends(".ffn.gate.weight")||ends(".markov_head.head.weight")||ends(".confidence_head.proj.weight");if(f32&&t.dtype!=DS41_SPARK_F32)throw std::invalid_argument("binding must be exactly promoted FP32: "+name);s->w[n]=t;return 0;}SPARK_CATCH}
 extern "C" int ds41_spark_project(ds41_spark*s,const void*h,void*out,int rows){SPARK_TRY{if(!s||!h||!out||rows<1||rows>8)throw std::invalid_argument("project rows1..8");s->project(h,out,rows);return 0;}SPARK_CATCH}
 extern "C" int ds41_spark_seed_projected(ds41_spark*s,const void*x,int64_t start,int rows){SPARK_TRY{if(!s||!x)throw std::invalid_argument("seed arguments");s->ingest(x,start,rows);return 0;}SPARK_CATCH}

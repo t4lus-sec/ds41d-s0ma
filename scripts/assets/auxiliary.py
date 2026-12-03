@@ -10,13 +10,14 @@ from .integrity import REVISION, atomic_write, sha256
 FROZEN_ENGRAM = {"bytes": 361360, "sha256": "82d2c1aba2806d001a6213731ad4be953447456ceb743707bedb41bdcf6fef5c"}
 
 
-def prepare(weights, out, library=None):
+def prepare(weights, out, library=None, inference_dir=None):
+    inf = inference_dir or (weights / "inference")
     roles = {
         "weight_index": weights / "model.safetensors.index.json",
-        "config": weights / "config.json", "inference_config": weights / "inference/config.json",
-        "tokenizer": weights / "tokenizer.json", "official_model": weights / "inference/model.py",
-        "official_kernel": weights / "inference/kernel.py", "official_engram": weights / "inference/engram.py",
-        "official_generate": weights / "inference/generate.py", "engram_export": out / "engram.json",
+        "config": weights / "config.json", "inference_config": inf / "config.json",
+        "tokenizer": weights / "tokenizer.json", "official_model": inf / "model.py",
+        "official_kernel": inf / "kernel.py", "official_engram": inf / "engram.py",
+        "official_generate": inf / "generate.py", "engram_export": out / "engram.json",
         "rope_export": out / "rope.bin", "rope_metadata": out / "rope.bin.json",
         "expert_manifest": out / "records.tsv",
     }

@@ -135,11 +135,17 @@ int main() {
   file += std::string("abcdefgh", 8);
   write("tiny.safetensors", file);
   write("model.safetensors.index.json",
-        Json({{"weight_map", {{"model.embed.weight", "tiny.safetensors"}}}})
+        Json({{"weight_map",
+               {{"model.embed.weight", "tiny.safetensors"},
+                {"layers.0.attn.wq_a.trellis", "model-exl3-L00.safetensors"},
+                {"layers.0.attn.wq_a.suh", "model-exl3-L00.safetensors"},
+                {"layers.0.attn.wq_a.svh", "model-exl3-L00.safetensors"},
+                {"layers.0.attn.wq_a.mul1", "model-exl3-L00.safetensors"}}}})
             .dump());
   Store store(base.string());
   auto t = store.tensor("embed.weight");
   assert(t.bytes == 8 && t.shape == std::vector<uint64_t>({2, 2}));
+  assert(store.tensors().size() == 1);
   assert(store.read(t) ==
          std::vector<uint8_t>({'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'}));
   assert(store.inventory().at("resident_bytes") == 8);

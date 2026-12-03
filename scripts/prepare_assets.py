@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import urllib.request
 
 sys.dont_write_bytecode = True
 from assets import auxiliary, expert_bank, integrity
@@ -60,6 +61,43 @@ def main():
         execute(args, weights, out, work)
 
 
+def ensure_official_inference(weights, out, expected, log):
+    """Ensure the 7 tiny official MIT inference/* files (~116 KB) exist and match input-identities.json.
+
+    Uses weights/inference if already complete and matching; otherwise fetches missing files into
+    out/inference (never modifying a read-only weights directory).
+    """
+    inf_items = {rel: ident for rel, ident in expected.items() if rel.startswith("inference/")}
+    if all((weights / rel).is_file()
+           and (weights / rel).stat().st_size == ident["bytes"]
+           and integrity.sha256(weights / rel) == ident["sha256"]
+           for rel, ident in inf_items.items()):
+        return weights / "inference"
+    dest_root = out
+    (dest_root / "inference").mkdir(parents=True, exist_ok=True)
+    headers = {"User-Agent": "ds41d-prepare-assets"}
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    base_url = f"https://huggingface.co/{integrity.REPO}/resolve/{integrity.REVISION}"
+    for rel, ident in sorted(inf_items.items()):
+        dst = dest_root / rel
+        if dst.is_file() and dst.stat().st_size == ident["bytes"] and integrity.sha256(dst) == ident["sha256"]:
+            continue
+        url = f"{base_url}/{rel}"
+        log(f"Fetching official {rel} ({ident['bytes']:,} bytes) into {dst}")
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = resp.read()
+        tmp = dst.with_name(dst.name + ".partial")
+        tmp.write_bytes(data)
+        if len(data) != ident["bytes"] or integrity.sha256(tmp) != ident["sha256"]:
+            tmp.unlink(missing_ok=True)
+            raise ValueError(f"Downloaded {rel} failed SHA-256 verification against pinned official revision")
+        tmp.replace(dst)
+    return dest_root / "inference"
+
+
 def execute(args, weights, out, work):
     # Qualified on CPython 3.12.3; any 3.12 works because the outputs are checked against the selected digests.
     if sys.version_info[:2] != (3, 12):
@@ -70,19 +108,39 @@ def execute(args, weights, out, work):
             raise ValueError(f"{name}=={PINS[name]} required; found {version}. Install requirements-assets.txt")
     # Verify the official small inputs before executing checkpoint Python code.
     expected = json.loads((HELPERS / "input-identities.json").read_text())
-    for relative, identity in expected.items():
-        path = weights / relative
-        if path.stat().st_size != identity["bytes"] or integrity.sha256(path) != identity["sha256"]:
-            raise ValueError(f"Wrong official input/revision: {relative}")
-    files = integrity.inventory(HELPERS / "hf-lfs.json")
-    actual_shards = sorted(set(json.loads((weights / "model.safetensors.index.json").read_text())["weight_map"].values()))
-    if actual_shards != sorted(f["path"] for f in files):
-        raise ValueError("Weight index shard inventory differs from the official LFS inventory")
-    if args.skip_integrity:
-        source = args.integrity_receipt or out / "full-integrity.json"
-        if not source.is_file():
-            raise ValueError("--skip-integrity requires --integrity-receipt FILE or an existing output receipt")
-        integrity.validate_receipt(source, weights, files)
+    standalone_sero = integrity.is_sero_standalone(weights)
+    inference_dir = weights / "inference"
+    if standalone_sero:
+        log(f"Detected standalone 0xSero EXL3 checkpoint at {weights}")
+        for relative in ("tokenizer.json", "tokenizer_config.json"):
+            identity = expected[relative]
+            path = weights / relative
+            if path.stat().st_size != identity["bytes"] or integrity.sha256(path) != identity["sha256"]:
+                raise ValueError(f"Wrong tokenizer file in standalone Sero checkpoint: {relative}")
+        cfg = json.loads((weights / "config.json").read_text())
+        if cfg.get("vocab_size") != 129280 or cfg.get("hidden_size") != 5120 or "eos_token_id" not in cfg:
+            raise ValueError("Unexpected config.json in standalone Sero checkpoint")
+        inference_dir = ensure_official_inference(weights, out, expected, log)
+        files, meta_sha = integrity.sero_inventory(weights, HELPERS / "hf-lfs.json")
+        if args.skip_integrity:
+            source = args.integrity_receipt or out / "full-integrity.json"
+            if not source.is_file():
+                raise ValueError("--skip-integrity requires --integrity-receipt FILE or an existing output receipt")
+            integrity.validate_sero_receipt(source, weights, files, meta_sha)
+    else:
+        for relative, identity in expected.items():
+            path = weights / relative
+            if path.stat().st_size != identity["bytes"] or integrity.sha256(path) != identity["sha256"]:
+                raise ValueError(f"Wrong official input/revision: {relative}")
+        files = integrity.inventory(HELPERS / "hf-lfs.json")
+        actual_shards = sorted(set(json.loads((weights / "model.safetensors.index.json").read_text())["weight_map"].values()))
+        if actual_shards != sorted(f["path"] for f in files):
+            raise ValueError("Weight index shard inventory differs from the official LFS inventory")
+        if args.skip_integrity:
+            source = args.integrity_receipt or out / "full-integrity.json"
+            if not source.is_file():
+                raise ValueError("--skip-integrity requires --integrity-receipt FILE or an existing output receipt")
+            integrity.validate_receipt(source, weights, files)
     log(f"Python {sys.version.split()[0]}; pinned packages {json.dumps(versions, sort_keys=True)}")
     log(f"Weights: {weights}; output: {out}")
     started = time.perf_counter()
@@ -103,16 +161,25 @@ def execute(args, weights, out, work):
         env[name] = str(work / subdir)
 
     def export(tool, *arguments):
-        subprocess.run([sys.executable, "-B", str(HELPERS / tool), "--weights", str(weights), *map(str, arguments)], env=env, check=True)
+        subprocess.run([sys.executable, "-B", str(HELPERS / tool), "--weights", str(weights),
+                        "--inference-dir", str(inference_dir), *map(str, arguments)], env=env, check=True)
 
-    step("full-integrity", lambda: integrity.prepare(weights, out, work, HELPERS / "hf-lfs.json", log,
-                                                      args.skip_integrity, args.integrity_receipt))
+    if standalone_sero:
+        step("full-integrity", lambda: integrity.prepare_sero(weights, out, work, HELPERS / "hf-lfs.json", log,
+                                                              args.skip_integrity, args.integrity_receipt))
+    else:
+        step("full-integrity", lambda: integrity.prepare(weights, out, work, HELPERS / "hf-lfs.json", log,
+                                                          args.skip_integrity, args.integrity_receipt))
 
     def records():
         manifest = expert_bank.inspect(weights, weights / "model.safetensors.index.json", work / "headers")
+        if standalone_sero:
+            if len(manifest["records"]) != 384 or not all(r["expert"].startswith("mtp.") for r in manifest["records"]):
+                raise ValueError(f"Expected 384 native MTP expert records in standalone Sero checkpoint, found {len(manifest['records'])}")
         expert_bank.export_tsv(manifest, weights, out / "records.tsv.partial")
         (out / "records.tsv.partial").replace(out / "records.tsv")
-        log(f"Expert records: {len(manifest['records']):,} (target and MTP); headers only")
+        label = "MTP only (target experts supplied by --exl3-experts)" if standalone_sero else "target and MTP"
+        log(f"Expert records: {len(manifest['records']):,} ({label}); headers only")
     step("expert-records", records)
     step("engram", lambda: export("export-engram.py", "--output", out / "engram.json"))
     # The installed service uses 1M rows, not the bringup tool's 8192 default.
@@ -122,7 +189,7 @@ def execute(args, weights, out, work):
             raise ValueError(f"{name} is not byte-identical to the selected export; check CUDA/PyTorch and tokenizer environment")
     if args.engram_library is None:
         log("Auxiliary uses the recorded frozen Engram library identity (not built by this command); see --engram-library")
-    step("auxiliary", lambda: auxiliary.prepare(weights, out, args.engram_library))
+    step("auxiliary", lambda: auxiliary.prepare(weights, out, args.engram_library, inference_dir=inference_dir))
     assets = {name: {"bytes": (out / name).stat().st_size, "sha256": integrity.sha256(out / name)} for name in OUTPUTS}
     report = dict(schema="ds41-assets-run-v1", completed_at=datetime.now(timezone.utc).isoformat(),
                   python=sys.version, dependencies=versions, weights=str(weights),

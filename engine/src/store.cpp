@@ -139,6 +139,14 @@ std::string Store::normalize(std::string n) {
   replace("e_score_correction_bias", "bias");
   return n;
 }
+static bool is_exl3_tensor_key(const std::string &k) {
+  auto ends = [&](const char *s) {
+    const size_t n = std::strlen(s);
+    return k.size() >= n && k.compare(k.size() - n, n, s) == 0;
+  };
+  return ends(".trellis") || ends(".suh") || ends(".svh") || ends(".mul1") ||
+         ends(".mcg");
+}
 Store::Store(const std::string &root, bool complete)
     : root_(std::filesystem::canonical(root)) {
   auto index = read_json((root_ / "model.safetensors.index.json").string());
@@ -146,6 +154,11 @@ Store::Store(const std::string &root, bool complete)
   std::map<std::string, uint64_t> starts;
   for (auto it = index.at("weight_map").begin();
        it != index.at("weight_map").end(); ++it) {
+    // Standalone EXL3 checkpoints (e.g. 0xSero 2.7 bpw) index their packed EXL3
+    // tensors in separate model-exl3-*.safetensors shards alongside the native
+    // shards. Those tensors are verified and loaded from sero-bank/ instead.
+    if (is_exl3_tensor_key(it.key()))
+      continue;
     std::string shard = it.value();
     std::filesystem::path relative(shard);
     if (relative.is_absolute() || relative.filename() != relative)

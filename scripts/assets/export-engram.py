@@ -13,12 +13,14 @@ from transformers import AutoTokenizer
 
 p=argparse.ArgumentParser()
 p.add_argument("--weights",required=True,type=Path)
+p.add_argument("--inference-dir",type=Path,default=None)
 p.add_argument("--output",required=True,type=Path)
 a=p.parse_args()
-sys.path.insert(0,str(a.weights/"inference"))
+inf=a.inference_dir or (a.weights/"inference")
+sys.path.insert(0,str(inf))
 from engram import EngramLayout, build_compressed_token_map, compute_hash_multipliers
 from types import SimpleNamespace
-config=json.loads((a.weights/"inference/config.json").read_text())
+config=json.loads((inf/"config.json").read_text())
 layout=EngramLayout.from_args(SimpleNamespace(**config))
 tokenizer=AutoTokenizer.from_pretrained(a.weights,local_files_only=True)
 cmap,size=build_compressed_token_map(tokenizer)
@@ -30,7 +32,11 @@ for i,layer in enumerate(layout.layer_ids):
     offsets=[0]
     for prime in primes[:-1]:offsets.append(offsets[-1]+prime)
     meta["layers"].append(dict(layer=layer,primes=primes,offsets=offsets,multipliers=multipliers[i]))
-meta["provenance"]={str(f.relative_to(a.weights)):hashlib.sha256(f.read_bytes()).hexdigest() for f in (a.weights/"inference/engram.py",a.weights/"inference/config.json",a.weights/"tokenizer.json")}
+meta["provenance"]={
+    "inference/engram.py":hashlib.sha256((inf/"engram.py").read_bytes()).hexdigest(),
+    "inference/config.json":hashlib.sha256((inf/"config.json").read_bytes()).hexdigest(),
+    "tokenizer.json":hashlib.sha256((a.weights/"tokenizer.json").read_bytes()).hexdigest(),
+}
 a.output.parent.mkdir(parents=True,exist_ok=True)
 tmp=a.output.with_suffix(".partial")
 tmp.write_text(json.dumps(meta,separators=(",",":"))+"\n")

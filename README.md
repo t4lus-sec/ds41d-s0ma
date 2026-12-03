@@ -180,15 +180,48 @@ The full list is in `git log 5b0ce26..`: one commit per change, each with what i
 
 ## Running it
 
-s0ma builds and runs this fork with its `ds41.sh` script. The script applies these changes onto upstream `5b0ce26`,
-fetches the banks and manages the service.
+### Plug-and-play install (recommended)
 
-Without it, the pieces are:
-1. `scripts/sero_bank.py fetch models/sero-bank` (about 186 GB) and `scripts/sero_bank.py dense models/sero-bank`.
-2. `"experts": "sero"` in `config.local.json`.
-3. Upstream's `scripts/build.sh` and `scripts/run.py start`.
+Requires an RTX PRO 6000 Blackwell (96 GB), 128 GB+ RAM, NVIDIA driver R615+, and CUDA Toolkit 13.4.0. On Ubuntu 24.04 (replace `ubuntu2404` with `ubuntu2204` on 22.04), add NVIDIA's CUDA APT keyring and install the build packages:
 
-The drafter's EXL3 bank is prepared by `ds41.sh`, and the steps are not yet documented outside it.
+```bash
+wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+sudo dpkg -i cuda-keyring_1.1-1_all.deb && rm -f cuda-keyring_1.1-1_all.deb
+sudo apt-get update
+sudo apt-get install -y build-essential cmake libssl-dev cuda-nvcc-13-4 cuda-cudart-dev-13-4 cuda-cccl-13-4 libcufile-dev-13-4
+```
+
+If you **already have** 0xSero's `DeepSeek-V4.1-Flash-1017-EXL3-2.7bpw` downloaded locally, run in **standalone Sero mode** (no 510 GB official checkpoint required — only fetches the 2 Engram shards `model-00047/00048` if not already inside `--sero-dir`, plus ~116 KB of official `inference/` scripts):
+
+```bash
+git clone https://github.com/t4lus-sec/ds41d-s0ma.git ds41d
+cd ds41d
+scripts/install_sero.sh --sero-dir /path/to/0xSero-DeepSeek-V4.1-Flash-1017-EXL3-2.7bpw --mtp-k2
+```
+
+If you **don't** have it downloaded yet (fetches 0xSero's 199 GB quant + DeepSeek's 2 Engram shards = ~402 GB total instead of ~700 GB):
+
+```bash
+scripts/install_sero.sh --mtp-k2
+```
+
+Useful flags:
+- `--weights /path/to/DeepSeek-V4.1-Flash-1017` — reuse an existing local copy of the official 510 GB checkpoint instead of standalone Sero mode.
+- `--max-context 1048576` — enable full 1M context (default is `262144` for extra VRAM expert slots).
+- `--mtp-k2` — quantize the 3-layer DSpark drafter to EXL3 K2 (~5 min, frees ~3.6 GB VRAM and speeds up decode without changing output distribution; auto-detected by `scripts/run.py`).
+- `--no-start` — build everything without starting the service.
+
+Every step is resumable. Once running, the OpenAI/Anthropic API is served on `http://127.0.0.1:18087/v1` (model ID
+`deepseek-v4.1-flash-1017`). Manage with `python3 scripts/run.py {start|stop|logs}`.
+
+### Manual steps
+
+1. `scripts/setup.sh` and `.venv/bin/python scripts/download.py` (official checkpoint, 510 GB).
+2. `.venv/bin/python scripts/sero_bank.py fetch models/sero-bank [--source /local/sero/dir]` (~175 GB) and
+   `.venv/bin/python scripts/sero_bank.py dense models/sero-bank/dense [--source /local/sero/dir]` (~3.8 GB).
+3. Put `"experts": "sero"` in `config.local.json`.
+4. `scripts/build.sh` and `python3 scripts/run.py start`.
+5. Optional: `.venv-exl3/bin/python scripts/mtp_bank.py quantize models/mtp-k2 --weights <weights> --k 2`.
 
 ## Credits
 

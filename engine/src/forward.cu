@@ -263,24 +263,32 @@ Store verified_store(const Config &c) {
   std::cerr << "native runtime " << native_blas_runtime().dump() << '\n';
   Store source(c.weights);
   source.verify_receipt(c.receipt);
+  const std::string aux_path =
+      c.auxiliary.empty() ? DS41_DEFAULT_AUXILIARY : c.auxiliary;
+  const std::filesystem::path aux_dir =
+      std::filesystem::path(aux_path).parent_path();
+  auto inference_file = [&](const std::string &rel) {
+    const std::string in_weights = c.weights + "/" + rel;
+    if (std::filesystem::exists(in_weights))
+      return in_weights;
+    return (aux_dir / rel).string();
+  };
   std::map<std::string, std::string> role_paths = {
       {"weight_index", c.weights + "/model.safetensors.index.json"},
       {"config", c.weights + "/config.json"},
-      {"inference_config", c.weights + "/inference/config.json"},
+      {"inference_config", inference_file("inference/config.json")},
       {"tokenizer", c.weights + "/tokenizer.json"},
-      {"official_model", c.weights + "/inference/model.py"},
-      {"official_kernel", c.weights + "/inference/kernel.py"},
-      {"official_engram", c.weights + "/inference/engram.py"},
-      {"official_generate", c.weights + "/inference/generate.py"},
+      {"official_model", inference_file("inference/model.py")},
+      {"official_kernel", inference_file("inference/kernel.py")},
+      {"official_engram", inference_file("inference/engram.py")},
+      {"official_generate", inference_file("inference/generate.py")},
       {"engram_export", c.engram},
       {"rope_export", c.rope},
       {"rope_metadata", c.rope + ".json"},
       {"expert_manifest", c.experts}};
   if (!c.engram_library.empty())
     role_paths.emplace("engram_library", c.engram_library);
-  auto auxiliary = authenticate_files(
-      c.auxiliary.empty() ? DS41_DEFAULT_AUXILIARY : c.auxiliary,
-      DS41_AUX_SHA256, role_paths);
+  auto auxiliary = authenticate_files(aux_path, DS41_AUX_SHA256, role_paths);
   if (auxiliary.at("weight_root") != c.weights ||
       auxiliary.at("revision") != "1bae0e1088993b9b82de08f59de5be5a34e42170")
     throw std::runtime_error("auxiliary checkpoint identity mismatch");
@@ -1114,6 +1122,18 @@ public:
     vram_checkpoint("native_after_native_weights");   // s0ma change 48
     load_sero_dense();
     vram_checkpoint("native_after_sero_dense");
+    // Verify every target dense linear and head is covered either natively or by Sero's EXL3 dense bank.
+    if (!dense_of("head") && !weights.count("head.weight"))
+      throw std::runtime_error("missing head.weight: standalone Sero weights require DS41_SERO_DENSE=1 and DS41_SERO_HEAD=1");
+    for (int l = 0; l < 40; ++l) {
+      const std::string lp = "layers." + std::to_string(l);
+      if (!dense_woa.count(lp + ".attn") && !weights.count(lp + ".attn.wo_a.weight"))
+        throw std::runtime_error("missing " + lp + ".attn.wo_a.weight: standalone Sero weights require DS41_SERO_DENSE=1");
+      for (const char *sfx : {".attn.wq_a", ".attn.wq_b", ".attn.wkv", ".attn.wo_b",
+                              ".ffn.shared_experts.w1", ".ffn.shared_experts.w2", ".ffn.shared_experts.w3"})
+        if (!dense_of(lp + sfx) && !weights.count(lp + sfx + ".weight"))
+          throw std::runtime_error("missing " + lp + sfx + ".weight: standalone Sero weights require DS41_SERO_DENSE=1");
+    }
     setup_l2_prefetch();   // s0ma change 127
     if (const char *v = std::getenv("DS41_HC_FUSED"); v && std::string(v) == "1") {   // s0ma change 128
       const size_t floats = ds41_dense_hc_fused_floats(H);
@@ -1202,9 +1222,14 @@ public:
         ds41_attn_topk_scratch(6, std::max(16384, config.max_context + 8)));
     vram_checkpoint("native_after_kv");
     auto records = ds41::load_records(c.experts);
-    if (records.size() != ds41::expert_count)
+    const bool mtp_only_manifest =
+        exl3 && records.size() == 384 &&
+        std::all_of(records.begin(), records.end(),
+                    [](const ds41::Record &r) { return r.id >= 15360 && r.id < ds41::expert_count; });
+    if (records.size() != ds41::expert_count && !mtp_only_manifest)
       throw std::runtime_error(
-          "expert manifest must include all 15744 logical ids");
+          exl3 ? "expert manifest must include all 15744 logical ids (or all 384 MTP ids 15360..15743 with --exl3-experts)"
+               : "expert manifest must include all 15744 logical ids");
     // The manifest is not trusted to select different weights: every tensor
     // view must land on the indexed native tensor in this verified checkpoint.
     validate_records(records);
@@ -1408,7 +1433,7 @@ public:
             H,
             H,
             weights.at("embed.weight").data.p,
-            weights.at("head.weight").data.as<float>(),
+            weights.count("head.weight") ? weights.at("head.weight").data.as<float>() : nullptr,
             stream,
             blas,
             rope.as<float>(),
@@ -2669,10 +2694,16 @@ private:
       sum += weight.data.bytes;
       weights.emplace(n, std::move(weight));
     }
+    const char *sero_dense_env = std::getenv("DS41_SERO_DENSE");
+    const bool sero_dense_active = sero_dense_env && *sero_dense_env && std::string(sero_dense_env) != "0";
     for (int l = 0; l < (config.load_mtp ? 43 : 40); ++l) {
       std::string p = (l < 40 ? "layers." + std::to_string(l)
                               : "mtp." + std::to_string(l - 40)) +
                       ".attn.wo_a.";
+      if (l < 40 && !weights.count(p + "weight")) {
+        if (sero_dense_active) continue;   // standalone Sero checkpoint: supplied by load_sero_dense()
+        throw std::runtime_error("missing native " + p + "weight (standalone Sero weights require DS41_SERO_DENSE=1)");
+      }
       auto &a = w(p + "weight");
       auto &s = w(p + "scale");
       if (a.dtype != "F8_E4M3" && a.dtype != "F8_E4M3FN")
@@ -2781,13 +2812,42 @@ private:
       if (const size_t sl = kind.find(".slice."); sl != std::string::npos) kind = kind.substr(0, sl) + " slices";
       ++kinds[kind + " K" + std::to_string(bits)];
     };
+    // Canonical DeepSeek-V4.1-Flash-1017 target dense linear geometry for standalone 0xSero checkpoints
+    // where native FP8 dense tensors are absent from --weights and supplied directly by dense.bin.
+    auto parse_layer_prefix = [](const std::string &name, std::string &tail) -> int {
+      if (name.compare(0, 7, "layers.") != 0) return -1;
+      const size_t dot = name.find('.', 7);
+      if (dot == std::string::npos || dot == 7) return -1;
+      int l = 0;
+      for (size_t i = 7; i < dot; ++i) {
+        if (name[i] < '0' || name[i] > '9') return -1;
+        l = l * 10 + (name[i] - '0');
+        if (l >= 40) return -1;
+      }
+      tail = name.substr(dot + 1);
+      return l;
+    };
+    auto canonical_dense_shape = [&](const std::string &name, int k, int n) -> bool {
+      std::string tail;
+      if (parse_layer_prefix(name, tail) < 0) return false;
+      return (tail == "attn.wq_a" && k == H && n == 1280) ||
+             (tail == "attn.wq_b" && k == 1280 && n == 32768) ||
+             (tail == "attn.wkv" && k == H && n == 512) ||
+             (tail == "attn.wo_b" && k == 8192 && n == H) ||
+             (tail == "ffn.shared_experts.w1" && k == H && n == I) ||
+             (tail == "ffn.shared_experts.w3" && k == H && n == I) ||
+             (tail == "ffn.shared_experts.w2" && k == I && n == H);
+    };
     for (const auto &t : meta.at("tensors")) {
       std::string name = t.at("name").get<std::string>();
       if (name.compare(0, 6, "model.") == 0) name = name.substr(6);
       const int k = t.at("k").get<int>(), n = t.at("n").get<int>(), bits = t.at("bits").get<int>();
       auto it = weights.find(name + ".weight");
-      const bool fp8 = it != weights.end() && (it->second.dtype == "F8_E4M3" || it->second.dtype == "F8_E4M3FN");
-      const bool shape = fp8 && it->second.shape == std::vector<uint64_t>({uint64_t(n), uint64_t(k)});
+      const bool native_missing = (it == weights.end());
+      const bool fp8 = !native_missing && (it->second.dtype == "F8_E4M3" || it->second.dtype == "F8_E4M3FN");
+      const bool shape = native_missing
+                             ? canonical_dense_shape(name, k, n)
+                             : (fp8 && it->second.shape == std::vector<uint64_t>({uint64_t(n), uint64_t(k)}));
       const bool kernel = (k == 128 || k == 256 || k == 1280 || k == 2304 || k == 5120 || k == 8192) && n % 128 == 0 &&
                           bits >= 2 && bits <= 5;
       bool wanted = only.empty();
@@ -2800,43 +2860,58 @@ private:
         continue;
       }
       // s0ma change 43: Sero's K4 head in place of the native BF16 one (DS41_SERO_HEAD=1): the target's logits and the
-      // drafter's (through the services' head callback) both come from it, in FP32
+      // drafter's (through the services' head callback) both come from it, in FP32. In standalone Sero mode (no native
+      // head.weight), load it unless DS41_SERO_HEAD=0 was explicitly set.
       if (name == "head") {
         const char *hv = std::getenv("DS41_SERO_HEAD");
         auto hit = weights.find("head.weight");
-        if (hv && std::string(hv) == "1" && t.at("codebook").get<std::string>() == "mul1" && k == H && n == V &&
-            bits >= 2 && bits <= 5 && hit != weights.end() && hit->second.dtype == "BF16" &&
-            hit->second.shape == std::vector<uint64_t>({uint64_t(V), uint64_t(H)})) {
+        const bool head_missing = (hit == weights.end());
+        const bool want_head = hv ? (std::string(hv) == "1") : head_missing;
+        if (want_head && t.at("codebook").get<std::string>() == "mul1" && k == H && n == V &&
+            bits >= 2 && bits <= 5 &&
+            (head_missing || (hit->second.dtype == "BF16" &&
+             hit->second.shape == std::vector<uint64_t>({uint64_t(V), uint64_t(H)})))) {
           load_record("head", t);
-          freed += hit->second.data.bytes;
-          hit->second.data.release();
-          hit->second.dtype = "EXL3";
+          if (!head_missing) {
+            freed += hit->second.data.bytes;
+            hit->second.data.release();
+            hit->second.dtype = "EXL3";
+          } else {
+            freed += size_t(V) * size_t(H) * (config.fused_head_library.empty() ? 4 : 2);
+          }
         } else ++skipped;
         continue;
       }
       if (t.at("codebook").get<std::string>() != "mul1" || !shape || !kernel || !wanted ||
-          weights.count(name + ".scale") == 0) {
+          (!native_missing && weights.count(name + ".scale") == 0)) {
         ++skipped;
         continue;
       }
       load_record(name, t);
-      auto &weight = it->second, &scale = w(name + ".scale");
-      freed += weight.data.bytes + scale.data.bytes;
-      weight.data.release();
-      scale.data.release();
-      weight.dtype = "EXL3";   // dtype filters (FP8 scratch sizing, the rows check) now pass over it
+      if (!native_missing) {
+        auto &weight = it->second, &scale = w(name + ".scale");
+        freed += weight.data.bytes + scale.data.bytes;
+        weight.data.release();
+        scale.data.release();
+        weight.dtype = "EXL3";   // dtype filters (FP8 scratch sizing, the rows check) now pass over it
+      } else {
+        freed += size_t(n) * size_t(k) + size_t(n / 32) * size_t(k / 32);
+      }
     }
     // wo_a: a layer's eight slices replace its [8192, 4096] weight (BF16 after the load's promotion, or FP8 with
     // --reuse-woa), group g taking o's columns g*4096.. and writing wo's columns g*1024.. (ds41d's grouped wo_a)
     for (auto &[woa, slices] : woa_slices) {
       auto it = weights.find(woa + ".weight");
+      const bool woa_missing = (it == weights.end());
+      std::string tail;
+      const bool canonical_woa = parse_layer_prefix(woa, tail) >= 0 && tail == "attn.wo_a";
       std::map<int, const Json *> by_group;
       for (const Json *t : slices) {
         const std::string name = (*t).at("name").get<std::string>();
         by_group[std::stoi(name.substr(name.rfind('.') + 1))] = t;
       }
-      if (it == weights.end() || it->second.shape != std::vector<uint64_t>({8192, 4096}) || by_group.size() != 8 ||
-          by_group.begin()->first != 0 || by_group.rbegin()->first != 7) {
+      if ((woa_missing ? !canonical_woa : it->second.shape != std::vector<uint64_t>({8192, 4096})) ||
+          by_group.size() != 8 || by_group.begin()->first != 0 || by_group.rbegin()->first != 7) {
         skipped += slices.size();
         continue;
       }
@@ -2844,10 +2919,14 @@ private:
       for (auto &[g, t] : by_group) same_bits = same_bits && (*t).at("bits") == (*by_group.begin()->second).at("bits");
       if (!same_bits) { skipped += slices.size(); continue; }   // one launch runs them all at one width
       for (auto &[g, t] : by_group) load_record(woa + ".slice." + std::to_string(g), *t);   // consecutive entries
-      freed += it->second.data.bytes;
-      it->second.data.release();
-      it->second.dtype = "EXL3";
-      if (auto sc = weights.find(woa + ".scale"); sc != weights.end()) { freed += sc->second.data.bytes; sc->second.data.release(); }
+      if (!woa_missing) {
+        freed += it->second.data.bytes;
+        it->second.data.release();
+        it->second.dtype = "EXL3";
+        if (auto sc = weights.find(woa + ".scale"); sc != weights.end()) { freed += sc->second.data.bytes; sc->second.data.release(); }
+      } else {
+        freed += (config.reuse_woa ? size_t(8192) * 4096 : size_t(8192) * 4096 * 2) + size_t(256) * 128;
+      }
       dense_woa.insert(woa.substr(0, woa.size() - 5));   // "layers.L.attn"
     }
     {   // s0ma change 54: Sero's dense records are on the GPU now; drop their page cache before the RAM tier is pinned
@@ -2882,7 +2961,10 @@ private:
     used += dense_split_partial[0].bytes + dense_split_counts[0].bytes + dense_cache.bytes + dense_rows_a.bytes +
             dense_rows_c.bytes;
     // s0ma change 48: with all 40 layers' wo_a as Sero's slices, the shared BF16 scratch for the native wo_a is dead
-    if (dense_woa.size() == 40 && woa_scratch.bytes) { freed += woa_scratch.bytes; woa_scratch.release(); }
+    if (dense_woa.size() == 40) {
+      if (woa_scratch.bytes) { freed += woa_scratch.bytes; woa_scratch.release(); }
+      else if (config.reuse_woa) { freed += size_t(8192) * 4096 * 2; }
+    }
     dense_extra_gib = freed > used ? double(freed - used) / double(size_t(1) << 30) : 0;
     std::cerr << "Sero dense EXL3 (" << meta.at("source").get<std::string>() << "): " << table.size() << " tensors, "
               << used / 1e9 << " GB in place of " << freed / 1e9 << " GB of FP8 (" << skipped << " left native):";

@@ -9,23 +9,26 @@ per expert in the K2/K3 banks' layout at its own width (8.9 / 13.3 / 17.7 / 22.2
 Only the routed experts are taken; ds41d keeps every other tensor (attention, shared experts, head, drafter) native,
 where the quant has K4/K5 for them, so the bank is Sero's experts, not the whole quant.
 
-  inspect [--source REPO[@REV]]     tensor names, dtypes and shapes of layer 0's first experts (no weights)
-  fetch DIR [--source REPO[@REV]] [--layers 0-39] [--threads 16]
+  inspect [--source REPO[@REV]|DIR]     tensor names, dtypes and shapes of layer 0's first experts (no weights)
+  fetch DIR [--source REPO[@REV]|DIR] [--layers 0-39] [--threads 16]
                                     ~186 GB; resumes (layers with a matching receipt are kept); then writes
                                     DIR/records-mixed.tsv, DIR/receipts.json, DIR/mixed-p80.placement, DIR/layers.json
   verify DIR                        recompute each bank file's SHA-256 and re-stamp its receipt
-  dense DIR [--source REPO[@REV]]   s0ma N1: every EXL3 tensor that is not a routed expert (attention, shared experts,
+  dense DIR [--source REPO[@REV]|DIR]   s0ma N1: every EXL3 tensor that is not a routed expert (attention, shared experts,
                                     head; ~3 GB) into DIR/dense.bin, one record each (trellis, then suh, then svh, as
                                     an expert projection's), and DIR/dense.json: each tensor's name, k, n, bits,
                                     codebook and offset. Prints the inventory (names and shapes, no weights).
 
-The revision defaults to the repo's current commit, which is then pinned in every receipt."""
+The source may be a Hugging Face REPO[@REV] (default: the repo's current commit, pinned in every receipt) or a
+local directory containing an already-downloaded 0xSero checkpoint (no network downloads)."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import struct
 import sys
+import threading
 import time
 import urllib.request
 
@@ -40,6 +43,86 @@ K2_REC = LAYOUTS[2][1]
 ALIASES = {'w1': ('w1', 'gate_proj', 'gate'), 'w3': ('w3', 'up_proj', 'up'), 'w2': ('w2', 'down_proj', 'down')}
 
 
+class LocalRepo:
+    """Read an already-downloaded 0xSero EXL3 checkpoint directory directly from local disk (no HTTP)."""
+    def __init__(self, path):
+        root = Path(path).expanduser().resolve()
+        if not (root / 'exl3_moe_plan.json').is_file():
+            # Also handle Hugging Face cache directories (models--0xSero--.../snapshots/<rev>)
+            snaps = sorted((root / 'snapshots').glob('*')) if (root / 'snapshots').is_dir() else []
+            hits = [s for s in snaps if (s / 'exl3_moe_plan.json').is_file()]
+            if hits:
+                root = hits[-1].resolve()
+            else:
+                raise SystemExit(f'--source {path}: missing exl3_moe_plan.json in local directory')
+        self.root = root
+        self.base = str(root) + '/'
+        self.name = f'local:{root.name}'
+        idx_path = root / 'model.safetensors.index.json'
+        if not idx_path.is_file():
+            raise SystemExit(f'--source {root}: missing model.safetensors.index.json')
+        self.index = json.loads(idx_path.read_text())['weight_map']
+        self.headers, self.fds, self.lock = {}, {}, threading.Lock()
+
+    def _read(self, name):
+        return (self.root / name).read_bytes()
+
+    def _fd(self, shard):
+        with self.lock:
+            fd = self.fds.get(shard)
+            if fd is None:
+                p = self.root / shard
+                if not p.is_file():
+                    raise FileNotFoundError(f'Missing local shard: {p}')
+                fd = os.open(p, os.O_RDONLY)
+                self.fds[shard] = fd
+            return fd
+
+    def read_range(self, shard, first, last):
+        fd = self._fd(shard)
+        need = last - first + 1
+        chunks, pos = [], first
+        while need > 0:
+            chunk = os.pread(fd, need, pos)
+            if not chunk:
+                raise OSError(f'unexpected EOF on {shard} at byte {pos} (wanted {last - first + 1} bytes)')
+            chunks.append(chunk)
+            pos += len(chunk)
+            need -= len(chunk)
+        return chunks[0] if len(chunks) == 1 else b''.join(chunks)
+
+    def __del__(self):
+        for fd in getattr(self, 'fds', {}).values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def header(self, shard):
+        with self.lock:
+            if shard in self.headers:
+                return self.headers[shard]
+        n = struct.unpack('<Q', self.read_range(shard, 0, 7))[0]
+        h = json.loads(self.read_range(shard, 8, 8 + n - 1))
+        h['__base__'] = 8 + n
+        with self.lock:
+            self.headers[shard] = h
+        return h
+
+    def meta(self, name):
+        shard = self.index.get(name)
+        if shard is None:
+            return None
+        entry = self.header(shard).get(name)
+        return (shard, entry) if entry else None
+
+
+def read_range(repo, shard, first, last):
+    if hasattr(repo, 'read_range'):
+        return repo.read_range(shard, first, last)
+    return kb.get(repo.base + shard, first, last)
+
+
 def revision(repo):
     req = urllib.request.Request(f'https://huggingface.co/api/models/{repo}', headers=kb._auth())
     with urllib.request.urlopen(req, timeout=60) as r:
@@ -47,18 +130,24 @@ def revision(repo):
 
 
 def open_repo(source):
-    name, _, rev = source.partition('@')
-    rev = rev or revision(name)
-    if len(rev) != 40:
-        raise SystemExit(f'--source {source}: want REPO or REPO@<40-hex commit>')
-    repo = kb.Repo(name, rev)
+    local_cand = Path(source).expanduser()
+    if local_cand.is_dir():
+        repo = LocalRepo(local_cand)
+        src_id = f'local:{repo.root}'
+    else:
+        name, _, rev = source.partition('@')
+        rev = rev or revision(name)
+        if len(rev) != 40:
+            raise SystemExit(f'--source {source}: want local DIR, REPO, or REPO@<40-hex commit>')
+        repo = kb.Repo(name, rev)
+        src_id = f'{name}@{rev}'
     plan = json.loads(repo._read('exl3_moe_plan.json'))
     if plan.get('codebook') != 'mul1':
         raise SystemExit(f'{repo.name}: codebook {plan.get("codebook")!r}; ds41d decodes mul1 only')
     widths = {int(l): [int(c) for c in v['k']] for l, v in plan['layers'].items()}
     if sorted(widths) != list(range(40)) or any(len(w) != 384 or set(w) - {2, 3, 4, 5} for w in widths.values()):
         raise SystemExit(f'{repo.name}: exl3_moe_plan.json is not 40 layers x 384 experts of widths 2..5')
-    return repo, f'{name}@{rev}', widths
+    return repo, src_id, widths
 
 
 def prefix(repo, layer, e, w):
@@ -98,7 +187,7 @@ def expert_record(repo, layer, e, bits):
         j = i
         while j + 1 < len(spans) and spans[j + 1][0] == spans[i][0] and spans[j + 1][1] - spans[j][2] <= 1 << 20:
             j += 1
-        raw = kb.get(repo.base + spans[i][0], spans[i][1], spans[j][2] - 1)
+        raw = read_range(repo, spans[i][0], spans[i][1], spans[j][2] - 1)
         for shard, a, b, d in spans[i:j + 1]:
             record[d:d + b - a] = raw[a - spans[i][1]:b - spans[i][1]]
         i = j + 1
@@ -338,7 +427,7 @@ def dense(out, source, threads):
                 base = repo.header(shard)['__base__']
                 for c in range(a, z, 64 << 20):   # 64 MiB range reads
                     e = min(z, c + (64 << 20))
-                    os.pwrite(fd, kb.get(repo.base + shard, base + c, base + e - 1), dest[x] + c - a)
+                    os.pwrite(fd, read_range(repo, shard, base + c, base + e - 1), dest[x] + c - a)
             done[0] += t['bytes']
         with ThreadPoolExecutor(threads) as pool:
             list(pool.map(one, zip(inv, tensors)))
@@ -357,7 +446,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('action', choices=['inspect', 'fetch', 'verify', 'dense'])
     p.add_argument('dir', type=Path, nargs='?')
-    p.add_argument('--source', default=REPO, help='REPO or REPO@REVISION (default: the repo\'s current commit)')
+    p.add_argument('--source', default=REPO, help='Local dir, REPO, or REPO@REVISION (default: the repo\'s current commit)')
     p.add_argument('--layers', default='0-39')
     p.add_argument('--threads', type=int, default=16)
     a = p.parse_args()

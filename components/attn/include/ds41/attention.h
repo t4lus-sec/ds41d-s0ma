@@ -16,6 +16,12 @@ int ds41_attn_unpack(const void* records, void* x, int rows, int format, void* s
 /* In-place BF16 roundtrip; cols multiple of32. format0 FP8, format1 FP4/16,
  * format2 FP4/32. Primarily attention output and index Q. */
 int ds41_attn_roundtrip(void* x, int rows, int cols, int format, void* stream);
+/* Fused inverse-RoPE (last rd=64 dims of each 512-dim head) + SWA FP8 roundtrip in-place on BF16[rows, 64, 512].
+ * Bit-identical to ds41_dense_rope(inverse=1) followed by ds41_attn_roundtrip(DS41_SWA_FP8). */
+int ds41_attn_inv_rope_roundtrip_f8(void* x, const float* freq, int rows, void* stream);
+/* Fused SWA FP8 pack directly into ring buffer at ((*start + row) % capacity) * 528.
+ * Bit-identical to ds41_attn_pack(DS41_SWA_FP8) + ds41_attn_ring_write_at(..., 528, ...). */
+int ds41_attn_pack_ring_f8_at(const void* x, void* ring, const int64_t* start, int rows, int capacity, void* stream);
 /* Raw ratio2 pooling: row-addressed FP32 values/scores in ring>=8. Write all
  * verify rows before call; each completed pair reads absolute positions. Output
  * has rows entries, odd positions emit pooled BF16, even positions zero. */
@@ -93,6 +99,11 @@ int ds41_attn_sparse_fused(const void* q, const ds41_attn_kv_source* source, con
                            const int32_t* local_idx, void* o, int rows, int topk, int tile_heads, void* stream);
 int ds41_attn_sparse_split_fused(const void* q, const ds41_attn_kv_source* source, const float* sink,
                                  const int32_t* local_idx, void* o, float* scores,
+                                 int rows, int topk, int tile_heads, void* stream);
+/* Single-launch direct-KV QK+PV without gather or local_idx buffer (computes local_idx inline from source).
+ * Bit-identical to ds41_attn_gather(_at) + ds41_attn_sparse_split. counts: rows * 64/tile_heads zeroed, left zeroed. */
+int ds41_attn_sparse_qkpv_direct(const void* q, const ds41_attn_kv_source* source, const float* sink,
+                                 void* o, float* scores, unsigned* counts,
                                  int rows, int topk, int tile_heads, void* stream);
 /* Index q BF16[p,32,128] already MXFP4 roundtripped. k records68B, weights
  * BF16[p,32] includes 1/64 scaling. out BF16[p,nscan]. key_ids may be NULL

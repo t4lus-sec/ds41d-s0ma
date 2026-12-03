@@ -401,6 +401,156 @@ __global__ __launch_bounds__(256,1) void prefill_rot(const DeviceExpert* table,c
     for(int row=warp;row<64;row+=8)if(m0+row<job.tokens)
         rotate_output(out+row*128,sv+blockIdx.x*128,job.output+size_t(m0+row)*N+blockIdx.x*128,lane);
 }
+// 2-CTA/SM low-register streaming prefill_rot_v2: replaces cur[8]+next[8] (16 TileW structs) with a 2-slot ring
+// (wcur/wnxt) and pre-zeros tail smem rows to remove branches from the inner MMA loop. Exact same MMA K-order -> bit-identical.
+template<int BITS>
+__global__ __launch_bounds__(256,2) void prefill_rot_v2(const DeviceExpert* table,const GemmJob* jobs,int projection,
+                                                        int N,int K,const half* rotated) {DS41_PDL_WAIT();
+    const GemmJob job=jobs[blockIdx.y];
+    const int m0=blockIdx.z*64;if(m0>=job.tokens)return;
+    if(!rotated)rotated=reinterpret_cast<const half*>(job.x_scale);
+    DeviceExpert e=table[job.expert];wait_ready(e);
+    const uint32_t* B=weights(e,projection);
+    const half* sv=scales(e,projection)+K;
+    __shared__ __align__(16) unsigned char smem[2*64*136*2];
+    half* As=reinterpret_cast<half*>(smem);
+    float* out=reinterpret_cast<float*>(smem);
+    const int warp=threadIdx.x/32,lane=threadIdx.x%32,r=lane/4,rows=min(64,job.tokens-m0);
+    if(rows<64){
+        const int tail_vecs=(64-rows)*17;
+        uint4* s0=reinterpret_cast<uint4*>(As+rows*136);
+        uint4* s1=reinterpret_cast<uint4*>(As+(64+rows)*136);
+        const uint4 z=make_uint4(0u,0u,0u,0u);
+        for(int i=threadIdx.x;i<tail_vecs;i+=256){s0[i]=z;s1[i]=z;}
+        __syncthreads();
+    }
+    auto stage=[&](int k0,int st){
+        half* dst=As+st*64*136;
+        for(int i=threadIdx.x;i<rows*16;i+=256){const int row=i>>4,c=(i&15)*8;
+            cp_async16(dst+row*136+c,rotated+size_t(m0+row)*K+k0+c);}
+        asm volatile("cp.async.commit_group;");
+    };
+    auto load_w=[&](int kt){
+        return load_tile<BITS>(B+(size_t(kt)*(N/16)+blockIdx.x*8+warp)*(8*BITS),lane);
+    };
+    float acc[4][2][4]={};
+    stage(0,0);
+    TileW<BITS> wcur=load_w(0);
+    for(int k0=0,st=0;k0<K;k0+=128,st^=1){
+        const bool more=k0+128<K;
+        if(more){stage(k0+128,st^1);asm volatile("cp.async.wait_group 1;":::"memory");}
+        else asm volatile("cp.async.wait_group 0;":::"memory");
+        __syncthreads();
+        const half* A=As+st*64*136;
+        const int kt0=k0/16;
+        #pragma unroll
+        for(int ki=0;ki<8;++ki){
+            TileW<BITS> wnxt;
+            const bool has_next=(ki<7)||more;
+            if(has_next)wnxt=load_w(kt0+ki+1);
+            Pair f0,f1;dqk<BITS>(wcur,f0,f1,lane);
+            #pragma unroll
+            for(int mi=0;mi<4;++mi){
+                const uint32_t* p0=reinterpret_cast<const uint32_t*>(A+(mi*16+r)*136)+ki*8+(lane&3);
+                const uint32_t* p1=reinterpret_cast<const uint32_t*>(A+(mi*16+r+8)*136)+ki*8+(lane&3);
+                uint32_t a[4]={p0[0],p1[0],p0[4],p1[4]};
+                mma(acc[mi][0],a,f0);mma(acc[mi][1],a,f1);
+            }
+            if(has_next)wcur=wnxt;
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for(int mi=0;mi<4;++mi){
+        #pragma unroll
+        for(int hr=0;hr<2;++hr){
+            int row=mi*16+r+hr*8;
+            #pragma unroll
+            for(int f=0;f<2;++f){int col=warp*16+f*8+(lane&3)*2;
+                out[row*128+col]=acc[mi][f][hr*2];out[row*128+col+1]=acc[mi][f][hr*2+1];
+            }
+        }
+    }
+    __syncthreads();
+    for(int row=warp;row<64;row+=8)if(m0+row<job.tokens)
+        rotate_output(out+row*128,sv+blockIdx.x*128,job.output+size_t(m0+row)*N+blockIdx.x*128,lane);
+}
+// Combined Gate+Up 2-CTA/SM prefill kernel: blockIdx.y in [0..count) runs Gate, [count..2*count) runs Up.
+// Eliminates serial launch barrier and doubles CTA parallelism on small/mixed-width prefill waves; bit-identical.
+template<int BITS>
+__global__ __launch_bounds__(256,2) void prefill_rot_v2_gu(const DeviceExpert* table,const GemmJob* gjobs,
+                                                           const GemmJob* ujobs,int count,int N,int K) {DS41_PDL_WAIT();
+    const bool is_up=int(blockIdx.y)>=count;
+    const GemmJob job=is_up?ujobs[blockIdx.y-count]:gjobs[blockIdx.y];
+    const int projection=is_up?int(Projection::Up):int(Projection::Gate);
+    const int m0=blockIdx.z*64;if(m0>=job.tokens)return;
+    const half* rotated=reinterpret_cast<const half*>(job.x_scale);
+    DeviceExpert e=table[job.expert];wait_ready(e);
+    const uint32_t* B=weights(e,projection);
+    const half* sv=scales(e,projection)+K;
+    __shared__ __align__(16) unsigned char smem[2*64*136*2];
+    half* As=reinterpret_cast<half*>(smem);
+    float* out=reinterpret_cast<float*>(smem);
+    const int warp=threadIdx.x/32,lane=threadIdx.x%32,r=lane/4,rows=min(64,job.tokens-m0);
+    if(rows<64){
+        const int tail_vecs=(64-rows)*17;
+        uint4* s0=reinterpret_cast<uint4*>(As+rows*136);
+        uint4* s1=reinterpret_cast<uint4*>(As+(64+rows)*136);
+        const uint4 z=make_uint4(0u,0u,0u,0u);
+        for(int i=threadIdx.x;i<tail_vecs;i+=256){s0[i]=z;s1[i]=z;}
+        __syncthreads();
+    }
+    auto stage=[&](int k0,int st){
+        half* dst=As+st*64*136;
+        for(int i=threadIdx.x;i<rows*16;i+=256){const int row=i>>4,c=(i&15)*8;
+            cp_async16(dst+row*136+c,rotated+size_t(m0+row)*K+k0+c);}
+        asm volatile("cp.async.commit_group;");
+    };
+    auto load_w=[&](int kt){
+        return load_tile<BITS>(B+(size_t(kt)*(N/16)+blockIdx.x*8+warp)*(8*BITS),lane);
+    };
+    float acc[4][2][4]={};
+    stage(0,0);
+    TileW<BITS> wcur=load_w(0);
+    for(int k0=0,st=0;k0<K;k0+=128,st^=1){
+        const bool more=k0+128<K;
+        if(more){stage(k0+128,st^1);asm volatile("cp.async.wait_group 1;":::"memory");}
+        else asm volatile("cp.async.wait_group 0;":::"memory");
+        __syncthreads();
+        const half* A=As+st*64*136;
+        const int kt0=k0/16;
+        #pragma unroll
+        for(int ki=0;ki<8;++ki){
+            TileW<BITS> wnxt;
+            const bool has_next=(ki<7)||more;
+            if(has_next)wnxt=load_w(kt0+ki+1);
+            Pair f0,f1;dqk<BITS>(wcur,f0,f1,lane);
+            #pragma unroll
+            for(int mi=0;mi<4;++mi){
+                const uint32_t* p0=reinterpret_cast<const uint32_t*>(A+(mi*16+r)*136)+ki*8+(lane&3);
+                const uint32_t* p1=reinterpret_cast<const uint32_t*>(A+(mi*16+r+8)*136)+ki*8+(lane&3);
+                uint32_t a[4]={p0[0],p1[0],p0[4],p1[4]};
+                mma(acc[mi][0],a,f0);mma(acc[mi][1],a,f1);
+            }
+            if(has_next)wcur=wnxt;
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for(int mi=0;mi<4;++mi){
+        #pragma unroll
+        for(int hr=0;hr<2;++hr){
+            int row=mi*16+r+hr*8;
+            #pragma unroll
+            for(int f=0;f<2;++f){int col=warp*16+f*8+(lane&3)*2;
+                out[row*128+col]=acc[mi][f][hr*2];out[row*128+col+1]=acc[mi][f][hr*2+1];
+            }
+        }
+    }
+    __syncthreads();
+    for(int row=warp;row<64;row+=8)if(m0+row<job.tokens)
+        rotate_output(out+row*128,sv+blockIdx.x*128,job.output+size_t(m0+row)*N+blockIdx.x*128,lane);
+}
 // s0ma change 34 (N1): one dense job by value, up to 256 rows
 template<int BITS>
 __global__ __launch_bounds__(256,1) void prefill_one(const DeviceExpert* table,const GemmJob job,int N,int K,int xs,int os) {DS41_PDL_WAIT();
@@ -1026,18 +1176,43 @@ cudaError_t exl3_prefill_rotate(const DeviceExpert* t,const GemmJob* job,Project
     exl3_detail::rotate_job<<<(rows*(k/128)+7)/8,256,0,s>>>(t,job,int(p0),int(p1),k,a0,a1);
     return cudaGetLastError();
 }
+struct PrefillV2Cfg { int on = 0; bool read = false; };
+PrefillV2Cfg& prefill_v2_cfg(){
+    static PrefillV2Cfg c;
+    if(!c.read){
+        c.read=true;
+        const char* v=std::getenv("DS41_EXL3_PREFILL_V2");
+        c.on=(v&&v[0]=='1')?1:0;
+    }
+    return c;
+}
+void exl3_prefill_v2_config(int enabled){
+    PrefillV2Cfg& c=prefill_v2_cfg();
+    c.read=true;
+    c.on=enabled?1:0;
+}
+template<int BITS> cudaError_t launch_prefill_rot(dim3 grid,const DeviceExpert* t,const GemmJob* jobs,int p,int n,int k,const half* a,cudaStream_t s){
+    if(prefill_v2_cfg().on){
+        static cudaError_t set=cudaFuncSetAttribute(exl3_detail::prefill_rot_v2<BITS>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,cudaSharedmemCarveoutMaxShared);
+        (void)set;
+        exl3_detail::prefill_rot_v2<BITS><<<grid,256,0,s>>>(t,jobs,p,n,k,a);
+    }else{
+        exl3_detail::prefill_rot<BITS><<<grid,256,0,s>>>(t,jobs,p,n,k,a);
+    }
+    return cudaGetLastError();
+}
 cudaError_t exl3_prefill_rotated(const DeviceExpert* t,const GemmJob* job,Projection p,int n,int k,int rows,int bits,
                                  const half* a,cudaStream_t s){
     if(!t||!job||!a||rows<1||rows>256||n<=0||n%128||k<=0||k%128)return cudaErrorInvalidValue;
     const dim3 grid(n/128,1,(rows+63)/64);
     switch(bits){
-        case 2: exl3_detail::prefill_rot<2><<<grid,256,0,s>>>(t,job,int(p),n,k,a); break;
-        case 3: exl3_detail::prefill_rot<3><<<grid,256,0,s>>>(t,job,int(p),n,k,a); break;
-        case 4: exl3_detail::prefill_rot<4><<<grid,256,0,s>>>(t,job,int(p),n,k,a); break;
-        case 5: exl3_detail::prefill_rot<5><<<grid,256,0,s>>>(t,job,int(p),n,k,a); break;
+        case 2: return launch_prefill_rot<2>(grid,t,job,int(p),n,k,a,s);
+        case 3: return launch_prefill_rot<3>(grid,t,job,int(p),n,k,a,s);
+        case 4: return launch_prefill_rot<4>(grid,t,job,int(p),n,k,a,s);
+        case 5: return launch_prefill_rot<5>(grid,t,job,int(p),n,k,a,s);
         default: return cudaErrorInvalidValue;
     }
-    return cudaGetLastError();
 }
 // s0ma change 76: the same for `count` jobs in one launch each (exl3.cuh)
 cudaError_t exl3_prefill_rotate_group(const DeviceExpert* t,const GemmJob* j0,const GemmJob* j1,int count,Projection p0,
@@ -1051,13 +1226,35 @@ cudaError_t exl3_prefill_rotated_group(const DeviceExpert* t,const GemmJob* jobs
     if(!t||!jobs||count<1||count>65535||max_rows<1||max_rows>256||n<=0||n%128||k<=0||k%128)return cudaErrorInvalidValue;
     const dim3 grid(n/128,count,(max_rows+63)/64);
     switch(bits){
-        case 2: exl3_detail::prefill_rot<2><<<grid,256,0,s>>>(t,jobs,int(p),n,k,nullptr); break;
-        case 3: exl3_detail::prefill_rot<3><<<grid,256,0,s>>>(t,jobs,int(p),n,k,nullptr); break;
-        case 4: exl3_detail::prefill_rot<4><<<grid,256,0,s>>>(t,jobs,int(p),n,k,nullptr); break;
-        case 5: exl3_detail::prefill_rot<5><<<grid,256,0,s>>>(t,jobs,int(p),n,k,nullptr); break;
+        case 2: return launch_prefill_rot<2>(grid,t,jobs,int(p),n,k,nullptr,s);
+        case 3: return launch_prefill_rot<3>(grid,t,jobs,int(p),n,k,nullptr,s);
+        case 4: return launch_prefill_rot<4>(grid,t,jobs,int(p),n,k,nullptr,s);
+        case 5: return launch_prefill_rot<5>(grid,t,jobs,int(p),n,k,nullptr,s);
         default: return cudaErrorInvalidValue;
     }
+}
+template<int BITS> cudaError_t launch_prefill_rot_gu(dim3 grid,const DeviceExpert* t,const GemmJob* g,const GemmJob* u,int count,int n,int k,cudaStream_t s){
+    static cudaError_t set=cudaFuncSetAttribute(exl3_detail::prefill_rot_v2_gu<BITS>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,cudaSharedmemCarveoutMaxShared);
+    (void)set;
+    exl3_detail::prefill_rot_v2_gu<BITS><<<grid,256,0,s>>>(t,g,u,count,n,k);
     return cudaGetLastError();
+}
+cudaError_t exl3_prefill_rotated_gu_group(const DeviceExpert* t,const GemmJob* g,const GemmJob* u,int count,int n,int k,
+                                          int max_rows,int bits,cudaStream_t s){
+    if(!t||!g||!u||count<1||count>32767||max_rows<1||max_rows>256||n<=0||n%128||k<=0||k%128)return cudaErrorInvalidValue;
+    if(!prefill_v2_cfg().on){
+        auto e=exl3_prefill_rotated_group(t,g,count,Projection::Gate,n,k,max_rows,bits,s);
+        return e==cudaSuccess?exl3_prefill_rotated_group(t,u,count,Projection::Up,n,k,max_rows,bits,s):e;
+    }
+    const dim3 grid(n/128,2*count,(max_rows+63)/64);
+    switch(bits){
+        case 2: return launch_prefill_rot_gu<2>(grid,t,g,u,count,n,k,s);
+        case 3: return launch_prefill_rot_gu<3>(grid,t,g,u,count,n,k,s);
+        case 4: return launch_prefill_rot_gu<4>(grid,t,g,u,count,n,k,s);
+        case 5: return launch_prefill_rot_gu<5>(grid,t,g,u,count,n,k,s);
+        default: return cudaErrorInvalidValue;
+    }
 }
 // s0ma change 37: prefill pieces for the caller's FP16 GEMM
 cudaError_t exl3_dense_reconstruct(const DeviceExpert* t,int index,int n,int k,int bits,half* w,cudaStream_t s){

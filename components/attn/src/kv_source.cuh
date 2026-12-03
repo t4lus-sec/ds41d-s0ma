@@ -19,6 +19,18 @@ __device__ __forceinline__ float ds41_kv_exf4(uint8_t c) { return __half2float(_
 __device__ __forceinline__ uint32_t ds41_kv_pack(float lo, float hi) {
   return uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(lo))) | (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(hi))) << 16);
 }
+// Inline validity rule identical to gather_index (state.cu): returns slot if valid, -1 if masked.
+__device__ __forceinline__ int ds41_kv_valid_slot(const ds41_attn_kv_source &s, int row, int slot) {
+  if (slot >= s.width + s.k) return -1;
+  const int64_t pos = (s.dynamic_start ? *s.dynamic_start : s.start) + row;
+  if (slot < s.width) {
+    const int64_t p = s.prefill ? max(int64_t(0), pos - 127) + slot : pos - 127 + slot;
+    return (p >= 0 && p <= pos) ? slot : -1;
+  } else {
+    const int j = s.top_idx[int64_t(row) * s.k + slot - s.width];
+    return (j >= 0 && j < s.global_capacity && int64_t(j + 1) * s.ratio <= pos + 1) ? slot : -1;
+  }
+}
 // row: the query row within the launch (the gather's blockIdx.y); slot: its entry, valid (local index >= 0);
 // c: which 8 of the 512 columns
 __device__ __forceinline__ uint4 ds41_kv_load8(const ds41_attn_kv_source &s, int row, int slot, int c) {

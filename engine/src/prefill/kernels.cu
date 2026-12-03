@@ -36,13 +36,13 @@ __global__ void gather(const unsigned char*x,const unsigned char*s,const float*w
   if(!i)ow[r]=w[slot];
 }
 __global__ void gather_bf16(const __nv_bfloat16*x,const float*w,const int*slots,__nv_bfloat16*out,float*ow){DS41_PDL_WAIT();
-  int r=blockIdx.y,i=blockIdx.x*blockDim.x+threadIdx.x,slot=slots[r],src=slot/6;
-  if(i<H)out[size_t(r)*H+i]=x[size_t(src)*H+i];
-  if(!i)ow[r]=w[slot];
+  const int r=blockIdx.y, i=blockIdx.x*blockDim.x+threadIdx.x, slot=slots[r], src=slot/6;
+  if(i<H/8) reinterpret_cast<uint4*>(out)[size_t(r)*(H/8)+i]=reinterpret_cast<const uint4*>(x)[size_t(src)*(H/8)+i];
+  if(!i) ow[r]=w[slot];
 }
 __global__ void scatter(const __nv_bfloat16*x,const int*slots,__nv_bfloat16*out){DS41_PDL_WAIT();
-  int r=blockIdx.y,i=blockIdx.x*blockDim.x+threadIdx.x;
-  if(i<H)out[size_t(slots[r])*H+i]=x[size_t(r)*H+i];
+  const int r=blockIdx.y, i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i<H/8) reinterpret_cast<uint4*>(out)[size_t(slots[r])*(H/8)+i]=reinterpret_cast<const uint4*>(x)[size_t(r)*(H/8)+i];
 }
 }
 void select_routes(const float*b,const float*u,int*i,float*w,cudaStream_t s){select<<<1,32,0,s>>>(b,u,i,w);}
@@ -51,10 +51,10 @@ void gather_routes(const unsigned char*x,const unsigned char*s,const float*w,con
   gather<<<dim3(20,rows),256,0,st>>>(x,s,w,slots,out,os,ow);
 }
 void gather_routes_bf16(const void*x,const float*w,const int*slots,void*out,float*ow,int rows,cudaStream_t st){
-  gather_bf16<<<dim3(20,rows),256,0,st>>>((const __nv_bfloat16*)x,w,slots,(__nv_bfloat16*)out,ow);
+  gather_bf16<<<dim3((H/8+255)/256,rows),256,0,st>>>((const __nv_bfloat16*)x,w,slots,(__nv_bfloat16*)out,ow);
 }
 void scatter_routes(const void*x,const int*slots,void*out,int rows,cudaStream_t s){
-  scatter<<<dim3(20,rows),256,0,s>>>((const __nv_bfloat16*)x,slots,(__nv_bfloat16*)out);
+  scatter<<<dim3((H/8+255)/256,rows),256,0,s>>>((const __nv_bfloat16*)x,slots,(__nv_bfloat16*)out);
 }
 }
 // ---- Batched prefill (--prefill-chunk) row kernels. The RMS, mHC promote/stats and Sinkhorn bodies are

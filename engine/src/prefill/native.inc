@@ -894,8 +894,7 @@ Json pmoe(int l,ds41e::prefill::Span span) {
           W.x.p,W.bw.as<float>(),rows,s);
       CK(ds41::exl3_prefill_rotate_group(table,g,u,int(n),ds41::Projection::Gate,ds41::Projection::Up,H,maxr,s));
       for(size_t a=0;a<n;){size_t b=a;int mr=0;while(b<n&&items[i+b].bits==items[i+a].bits){mr=std::max(mr,items[i+b].b->rows);++b;}
-        CK(ds41::exl3_prefill_rotated_group(table,g+a,int(b-a),ds41::Projection::Gate,I,H,mr,items[i+a].bits,s));
-        CK(ds41::exl3_prefill_rotated_group(table,u+a,int(b-a),ds41::Projection::Up,I,H,mr,items[i+a].bits,s));a=b;}
+        CK(ds41::exl3_prefill_rotated_gu_group(table,g+a,u+a,int(b-a),I,H,mr,items[i+a].bits,s));a=b;}
       CK(ds41::swiglu(W.gate.as<Bf16>(),W.up.as<Bf16>(),W.bw.as<float>(),W.act.as<Bf16>(),rows,I,10,s));
       CK(ds41::exl3_prefill_rotate_group(table,d,nullptr,int(n),ds41::Projection::Down,ds41::Projection::Down,I,maxr,s));
       for(size_t a=0;a<n;){size_t b=a;int mr=0;while(b<n&&items[i+b].bits==items[i+a].bits){mr=std::max(mr,items[i+b].b->rows);++b;}

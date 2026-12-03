@@ -528,7 +528,20 @@ def environment(cfg, render=True):
         # run below every A run), decode 86.40 -> 87.49 tok/s. dense_smem_check: wo_a 30.6-32.8 -> 21.0-23.9 us cold at
         # 1-4 rows with WN 2 ST 4 (exl3.cu's default for K5). "45" adds Sero's K4 wo_b (24.3-26.3 -> 20.5-22.3 us,
         # not yet A/B'd); a lab --env DS41_EXL3_DENSE_SMEM=0 turns it off
-        env.setdefault('DS41_EXL3_DENSE_SMEM', '5')
+        # s0ma change 155 + overnight 2026-12-03 bit-exact A/B (seed 21, 7/7 SHA-256 identical tokens, 6/6 prompts faster):
+        # - DS41_EXL3_DENSE_SMEM=45 (adds K4 wo_b smem alongside K5 wo_a)
+        # - DS41_EXL3_PREFILL_V2=1 (2-CTA/SM low-register streaming prefill_rot_v2 + combined Gate+Up, 1.08-1.36x kernel win)
+        # - DS41_ATTN_QKPV=1 (Change 152 single-launch decode QK+PV)
+        # - DS41_ATTN_FUSED_ROPE_RT=1 (1.94x fused inverse-RoPE + SWA-FP8 roundtrip, -40 launches/step)
+        # - DS41_ATTN_FUSED_PACK_RING=1 (fused SWA-FP8 pack -> ring write, -40 launches/step)
+        # - DS41_SPARK_DEVICE_CHAIN=1 (Change 154 1-sync GPU draft chain)
+        # Measured on 1M-ctx Sero + m22k4 adapter: 75.07 -> 75.94 tok/s (+1.16%, up to +2.64%), mean TTFT 1.358 -> 1.338 s (-1.46%).
+        env.setdefault('DS41_EXL3_DENSE_SMEM', '45')
+        env.setdefault('DS41_EXL3_PREFILL_V2', '1')
+        env.setdefault('DS41_ATTN_QKPV', '1')
+        env.setdefault('DS41_ATTN_FUSED_ROPE_RT', '1')
+        env.setdefault('DS41_ATTN_FUSED_PACK_RING', '1')
+        env.setdefault('DS41_SPARK_DEVICE_CHAIN', '1')
         # s0ma change 58: up to 8 GiB a prompt of the experts its last 256 rows routed and its sweep read from the drive,
         # into the RAM tier as they pass (change 57). Seed 22, 48 GiB tier: 41.2-42.8 -> 45.07 tok/s (three runs of
         # the build before), NVMe misses 7,842-7,879 -> 6,527, verify 54.1 -> 51.0 ms a step, tokens 7/7 identical.

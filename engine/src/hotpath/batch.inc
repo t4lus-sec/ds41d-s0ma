@@ -127,8 +127,12 @@ void battention_core(int l, int64_t pos, int m, int dfly_r0 = 0) {
   if(fused) CK(fused->rms_rope(kv.p,w(p+".kv_norm.weight").data.p,kv.p,
       batch_frequencies.as<float>((l>=2?6:0)*64*4),m,512,64,1e-20f,0,stream));
   else brope(kv,1,512,l,pos,m);
-  CK(ds41_attn_pack(kv.p,packed.p,m,DS41_SWA_FP8,stream));
-  CK(ds41_attn_ring_write_at(packed.p,windows[l].p,528,position_device.as<int64_t>(),m,RING,stream));
+  if(fused_pack_ring_on()) {
+    CK(ds41_attn_pack_ring_f8_at(kv.p,windows[l].p,position_device.as<int64_t>(),m,RING,stream));
+  } else {
+    CK(ds41_attn_pack(kv.p,packed.p,m,DS41_SWA_FP8,stream));
+    CK(ds41_attn_ring_write_at(packed.p,windows[l].p,528,position_device.as<int64_t>(),m,RING,stream));
+  }
   int owner=l<2?-1:l<8?2:l<14?8:l<20?14:20;
   int ratio=l<20?2:1;
   std::array<int32_t,6> lengths{}, block_lengths{};
@@ -214,37 +218,48 @@ void battention_core(int l, int64_t pos, int m, int dfly_r0 = 0) {
     }
   }
   Global *g=owner<0?nullptr:globals.at(owner).get();
-  CK(ds41_attn_gather_at(windows[l].p,RING,g?g->kv.p:nullptr,g?g->capacity:0,
-      k?top.as<int32_t>():nullptr,k,position_device.as<int64_t>(),m,ratio,
-      gather.p,local_idx.as<int32_t>(),stream));
   // Until a trailing-padding proof covers every sparse width, early rows use
   // their own exact extent. Once all rows have k=512 the M1..6 kernel runs once.
   bool uniform=pos>0 && std::min(512,int((pos+1)/ratio))==k;
   if(owner<0) uniform=pos>0;
-  if(uniform) {
-    if(k&&qkpv_on()) CK(ds41_attn_sparse_qkpv(q.p,gather.p,w(p+".attn_sink").data.as<float>(),   // s0ma change 152
-        local_idx.as<int32_t>(),o.p,sparse_scores.as<float>(),attn_counts.as<unsigned>(),m,128+k,16,stream));
-    else if(k) CK(ds41_attn_sparse_split(q.p,gather.p,w(p+".attn_sink").data.as<float>(),
-        local_idx.as<int32_t>(),o.p,sparse_scores.as<float>(),m,128+k,16,stream));
-    else CK(ds41_attn_sparse(q.p,gather.p,w(p+".attn_sink").data.as<float>(),
-        local_idx.as<int32_t>(),o.p,m,128,16,stream));
-  } else for(int r=0;r<m;++r) {
-    int kr=owner<0?0:std::min(512,int((pos+r+1)/ratio));
-    void *gr=gather.as<char>(size_t(r)*(128+k)*512*2);
-    auto *ix=local_idx.as<int32_t>(size_t(r)*(128+k)*4);
-    int width=128+kr;
-    if(pos+r==0) {
-      // Single-token official prefill at position zero, decode layout later.
-      CK(ds41_attn_gather_prefill_at(windows[l].p,RING,g?g->kv.p:nullptr,
-          g?g->capacity:0,kr?top.as<int32_t>():nullptr,kr,
-          position_device.as<int64_t>(),1,ratio,1,gr,ix,stream));
-      width=1+kr;
+  if(uniform && k && decode_fused_gather_on()) {
+    ds41_attn_kv_source src{windows[l].p, RING, g ? g->kv.p : nullptr, g ? g->capacity : 0,
+        top.as<int32_t>(), k, 0, position_device.as<int64_t>(), ratio, 128, 0};
+    CK(ds41_attn_sparse_qkpv_direct(q.p, &src, w(p+".attn_sink").data.as<float>(),
+        o.p, sparse_scores.as<float>(), attn_counts.as<unsigned>(), m, 128+k, 16, stream));
+  } else {
+    CK(ds41_attn_gather_at(windows[l].p,RING,g?g->kv.p:nullptr,g?g->capacity:0,
+        k?top.as<int32_t>():nullptr,k,position_device.as<int64_t>(),m,ratio,
+        gather.p,local_idx.as<int32_t>(),stream));
+    if(uniform) {
+      if(k&&qkpv_on()) CK(ds41_attn_sparse_qkpv(q.p,gather.p,w(p+".attn_sink").data.as<float>(),   // s0ma change 152
+          local_idx.as<int32_t>(),o.p,sparse_scores.as<float>(),attn_counts.as<unsigned>(),m,128+k,16,stream));
+      else if(k) CK(ds41_attn_sparse_split(q.p,gather.p,w(p+".attn_sink").data.as<float>(),
+          local_idx.as<int32_t>(),o.p,sparse_scores.as<float>(),m,128+k,16,stream));
+      else CK(ds41_attn_sparse(q.p,gather.p,w(p+".attn_sink").data.as<float>(),
+          local_idx.as<int32_t>(),o.p,m,128,16,stream));
+    } else for(int r=0;r<m;++r) {
+      int kr=owner<0?0:std::min(512,int((pos+r+1)/ratio));
+      void *gr=gather.as<char>(size_t(r)*(128+k)*512*2);
+      auto *ix=local_idx.as<int32_t>(size_t(r)*(128+k)*4);
+      int width=128+kr;
+      if(pos+r==0) {
+        // Single-token official prefill at position zero, decode layout later.
+        CK(ds41_attn_gather_prefill_at(windows[l].p,RING,g?g->kv.p:nullptr,
+            g?g->capacity:0,kr?top.as<int32_t>():nullptr,kr,
+            position_device.as<int64_t>(),1,ratio,1,gr,ix,stream));
+        width=1+kr;
+      }
+      CK(ds41_attn_sparse(q.as<char>(r*64*512*2),gr,w(p+".attn_sink").data.as<float>(),
+          ix,o.as<char>(r*64*512*2),1,width,16,stream));
     }
-    CK(ds41_attn_sparse(q.as<char>(r*64*512*2),gr,w(p+".attn_sink").data.as<float>(),
-        ix,o.as<char>(r*64*512*2),1,width,16,stream));
   }
-  brope(o,64,512,l,pos,m,true);
-  CK(ds41_attn_roundtrip(o.p,m,32768,DS41_SWA_FP8,stream));
+  if(fused_rope_rt_on()) {
+    CK(ds41_attn_inv_rope_roundtrip_f8(o.p,batch_frequencies.as<float>((l>=2?6:0)*64*4),m,stream));
+  } else {
+    brope(o,64,512,l,pos,m,true);
+    CK(ds41_attn_roundtrip(o.p,m,32768,DS41_SWA_FP8,stream));
+  }
 }
 // s0ma change 91: a multi-conversation step's attention at layer l. Each group's core runs on its own rows of the
 // step's q, kv, x, qa and o (row views), with its slot's rings and global arenas and its own positions, lengths,

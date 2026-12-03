@@ -84,6 +84,11 @@ cudaError_t exl3_prefill_rotate_group(const DeviceExpert* table, const GemmJob* 
                                       Projection p0, Projection p1, int k, int max_rows, cudaStream_t stream);
 cudaError_t exl3_prefill_rotated_group(const DeviceExpert* table, const GemmJob* jobs, int count, Projection p, int n,
                                        int k, int max_rows, int bits, cudaStream_t stream);
+/* Combined Gate+Up prefill launch for `count` same-width jobs (doubles CTA parallelism on narrow waves; bit-exact). */
+cudaError_t exl3_prefill_rotated_gu_group(const DeviceExpert* table, const GemmJob* gate_jobs, const GemmJob* up_jobs,
+                                          int count, int n, int k, int max_rows, int bits, cudaStream_t stream);
+/* 2-CTA/SM low-register streaming prefill_rot_v2 toggle (bit-identical to prefill_rot; env DS41_EXL3_PREFILL_V2=1). */
+void exl3_prefill_v2_config(int enabled);
 cudaError_t exl3_dense_prefill(const DeviceExpert* table, GemmJob job, int n, int k, int bits, cudaStream_t stream,
                                int x_stride = 0, int out_stride = 0);
 // s0ma change 43: exl3_dense's decode (no split, no groups) writing FP32 rows: job.output points to floats and

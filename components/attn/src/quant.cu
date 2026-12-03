@@ -72,3 +72,55 @@ extern "C" int ds41_attn_roundtrip(void*x,int rows,int cols,int f,void*st){
  if(f==2)packer<2,true><<<(rows*(cols/32)+7)/8,256,0,s>>>((bf*)x,nullptr,(bf*)x,rows,cols);
  return cudaGetLastError();
 }
+// Fused inverse-RoPE (rd=64 on dim=512, 64 heads) + DS41_SWA_FP8 in-place roundtrip (bit-identical, 1 launch).
+__global__ void inv_rope_roundtrip_f8(bf* x, const float* freq, int rows) {DS41_PDL_WAIT();
+ const int group = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+ const int groups = rows * 1024;
+ if (group >= groups) return;
+ const int row = group >> 10, g_h = group & 15;
+ float a = __bfloat162float(x[size_t(group) * 32 + lane]);
+ if (g_h >= 14) {
+  const int pair2 = ((g_h - 14) * 32 + lane) & ~1;
+  const float other = __shfl_xor_sync(0xffffffffu, a, 1);
+  const float c = freq[size_t(row) * 64 + pair2];
+  const float si = -freq[size_t(row) * 64 + pair2 + 1];
+  const float rot = (lane & 1) ? __fmaf_rn(a, c, __fmul_rn(other, si))
+                               : __fmaf_rn(a, c, -__fmul_rn(other, si));
+  a = __bfloat162float(__float2bfloat16_rn(rot));
+ }
+ float am = fabsf(a);
+ #pragma unroll
+ for (int d = 16; d; d >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, d));
+ const float sc = powceil(__fmul_rn(fmaxf(am, 1e-4f), 1.f / 448.f));
+ const float z = __fdiv_rn(a, sc);
+ const uint8_t v = __nv_cvt_float_to_fp8(fminf(448.f, fmaxf(-448.f, z)), __NV_SATFINITE, __NV_E4M3);
+ x[size_t(group) * 32 + lane] = __float2bfloat16_rn(__fmul_rn(f8(v), sc));
+}
+extern "C" int ds41_attn_inv_rope_roundtrip_f8(void* x, const float* freq, int rows, void* st) {
+ if (!x || !freq || rows < 1) return cudaErrorInvalidValue;
+ inv_rope_roundtrip_f8<<<(rows * 1024 + 7) / 8, 256, 0, (cudaStream_t)st>>>((bf*)x, freq, rows);
+ return cudaGetLastError();
+}
+// Fused SWA FP8 pack directly into the ring slot ((*start + row) % cap) * 528 (bit-identical, 1 launch).
+__global__ void pack_ring_f8_at(const bf* x, uint8_t* ring, const int64_t* start, int rows, int cap) {DS41_PDL_WAIT();
+ const int group = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+ const int groups = rows * 16; // 512 / 32 = 16 groups per row
+ if (group >= groups) return;
+ const int row = group >> 4, gg = group & 15;
+ const float a = __bfloat162float(x[size_t(row) * 512 + gg * 32 + lane]);
+ float am = fabsf(a);
+ #pragma unroll
+ for (int d = 16; d; d >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, d));
+ const float sc = powceil(__fmul_rn(fmaxf(am, 1e-4f), 1.f / 448.f));
+ const uint8_t sc_b = __float_as_uint(sc) >> 23;
+ const float z = __fdiv_rn(a, sc);
+ const uint8_t v = __nv_cvt_float_to_fp8(fminf(448.f, fmaxf(-448.f, z)), __NV_SATFINITE, __NV_E4M3);
+ uint8_t* dst = ring + (((*start) + row) % cap) * 528;
+ dst[gg * 32 + lane] = v;
+ if (lane == 0) dst[512 + gg] = sc_b;
+}
+extern "C" int ds41_attn_pack_ring_f8_at(const void* x, void* ring, const int64_t* start, int rows, int cap, void* st) {
+ if (!x || !ring || !start || rows < 1 || cap < rows) return cudaErrorInvalidValue;
+ pack_ring_f8_at<<<(rows * 16 + 7) / 8, 256, 0, (cudaStream_t)st>>>((const bf*)x, (uint8_t*)ring, start, rows, cap);
+ return cudaGetLastError();
+}

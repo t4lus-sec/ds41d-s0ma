@@ -27,7 +27,8 @@
 
 #include "kv_source.cuh"   // s0ma change 146
 // s0ma change 146: both kernels' bodies, plain (the gathered BF16 copy) or Fused (the caches, kv_source.cuh)
-template<bool Fused> __device__ __forceinline__ void ds41_qk_body(
+// DirectIdx=true computes valid slot inline from fs (identical to gather_index) without a local_idx buffer or launch.
+template<bool Fused, bool DirectIdx=false> __device__ __forceinline__ void ds41_qk_body(
  const bfloat16_t* q,const bfloat16_t* kv,const int* topk_idxs,float* scores,
  int b,int m,int n,int topk,const ds41_attn_kv_source& fs){DS41_PDL_WAIT();
  q += int64_t(blockIdx.y)*b*512;
@@ -42,8 +43,10 @@ template<bool Fused> __device__ __forceinline__ void ds41_qk_body(
     #pragma unroll
     for (int i_2 = 0; i_2 < 2; ++i_2) {
       int condval;
-      if ((((((t * 64) + ((((int)threadIdx.x) >> 5) * 8)) + ((((int)threadIdx.x) & 3) * 2)) + i_2) < topk)) {
-        condval = topk_idxs[((((((((int64_t)t) * (int64_t)64) + ((((int64_t)((int)threadIdx.x)) >> (int64_t)5) * (int64_t)8)) + ((((int64_t)((int)threadIdx.x)) & (int64_t)3) * (int64_t)2)) + ((((int64_t)0) * ((int64_t)topk)) * ((int64_t)m))) + (((int64_t)((int)blockIdx.x)) * ((int64_t)topk))) + ((int64_t)i_2))];
+      const int slot = (((t * 64) + ((((int)threadIdx.x) >> 5) * 8)) + ((((int)threadIdx.x) & 3) * 2)) + i_2;
+      if (slot < topk) {
+        if constexpr (DirectIdx) condval = ds41_kv_valid_slot(fs, int(blockIdx.x), slot);
+        else condval = topk_idxs[int64_t(blockIdx.x) * topk + slot];
       } else {
         condval = -1;
       }
@@ -53,7 +56,11 @@ template<bool Fused> __device__ __forceinline__ void ds41_qk_body(
     #pragma unroll
     for(int v=int(threadIdx.x); v<4096; v+=256) {
       int r=v/64,c=v%64;
-      int src=(t*64+r<topk)?topk_idxs[int64_t(blockIdx.x)*topk+t*64+r]:-1;
+      int src=-1;
+      if (t*64+r < topk) {
+        if constexpr (DirectIdx) src = ds41_kv_valid_slot(fs, int(blockIdx.x), t*64+r);
+        else src = topk_idxs[int64_t(blockIdx.x)*topk+t*64+r];
+      }
       uint4 value=make_uint4(0,0,0,0);
       if(src>=0 && src<n) { if constexpr(Fused) value=ds41_kv_load8(fs,int(blockIdx.x),src,c); else value=*(const uint4*)(kv+int64_t(src)*512+c*8); }
       int dst=(c/8)*4096+r*64+((c^r)&7)*8;
@@ -94,7 +101,7 @@ template<bool Fused> __device__ __forceinline__ void ds41_qk_body(
 
 // s0ma change 152: Ldcg reads the scores through L2 (__ldcg): the same values, for ds41_qkpv_kernel, whose scores
 // were written by other CTAs of the same launch
-template<bool Fused,bool Ldcg=false> __device__ __forceinline__ void ds41_pv_body(const float* __restrict__ attn_sink, const bfloat16_t* __restrict__ kv, bfloat16_t* __restrict__ o, const bfloat16_t* __restrict__ q, const int* __restrict__ topk_idxs, int b, int m, int n, int topk, const float* scores, const ds41_attn_kv_source& fs) {DS41_PDL_WAIT();
+template<bool Fused,bool Ldcg=false,bool DirectIdx=false> __device__ __forceinline__ void ds41_pv_body(const float* __restrict__ attn_sink, const bfloat16_t* __restrict__ kv, bfloat16_t* __restrict__ o, const bfloat16_t* __restrict__ q, const int* __restrict__ topk_idxs, int b, int m, int n, int topk, const float* scores, const ds41_attn_kv_source& fs) {DS41_PDL_WAIT();
   q += int64_t(blockIdx.y)*b*512;
   o += int64_t(blockIdx.y)*b*512;
   if constexpr(!Fused) kv += int64_t(blockIdx.x)*topk*512;
@@ -128,8 +135,10 @@ template<bool Fused,bool Ldcg=false> __device__ __forceinline__ void ds41_pv_bod
     #pragma unroll
     for (int i_2 = 0; i_2 < 2; ++i_2) {
       int condval;
-      if ((((((t * 64) + ((((int)threadIdx.x) >> 5) * 8)) + ((((int)threadIdx.x) & 3) * 2)) + i_2) < topk)) {
-        condval = topk_idxs[((((((((int64_t)t) * (int64_t)64) + ((((int64_t)((int)threadIdx.x)) >> (int64_t)5) * (int64_t)8)) + ((((int64_t)((int)threadIdx.x)) & (int64_t)3) * (int64_t)2)) + ((((int64_t)0) * ((int64_t)topk)) * ((int64_t)m))) + (((int64_t)((int)blockIdx.x)) * ((int64_t)topk))) + ((int64_t)i_2))];
+      const int slot = (((t * 64) + ((((int)threadIdx.x) >> 5) * 8)) + ((((int)threadIdx.x) & 3) * 2)) + i_2;
+      if (slot < topk) {
+        if constexpr (DirectIdx) condval = ds41_kv_valid_slot(fs, int(blockIdx.x), slot);
+        else condval = topk_idxs[int64_t(blockIdx.x) * topk + slot];
       } else {
         condval = -1;
       }
@@ -139,7 +148,11 @@ template<bool Fused,bool Ldcg=false> __device__ __forceinline__ void ds41_pv_bod
     #pragma unroll
     for(int v=int(threadIdx.x); v<4096; v+=256) {
       int r=v/64,c=v%64;
-      int src=(t*64+r<topk)?topk_idxs[int64_t(blockIdx.x)*topk+t*64+r]:-1;
+      int src=-1;
+      if (t*64+r < topk) {
+        if constexpr (DirectIdx) src = ds41_kv_valid_slot(fs, int(blockIdx.x), t*64+r);
+        else src = topk_idxs[int64_t(blockIdx.x)*topk+t*64+r];
+      }
       uint4 value=make_uint4(0,0,0,0);
       if(src>=0 && src<n) { if constexpr(Fused) value=ds41_kv_load8(fs,int(blockIdx.x),src,c); else value=*(const uint4*)(kv+int64_t(src)*512+c*8); }
       int dst=(c/8)*4096+r*64+((c^r)&7)*8;
@@ -276,4 +289,21 @@ extern "C" __global__ void __launch_bounds__(256,1) ds41_qkpv_kernel(const float
  __threadfence();
  if(!threadIdx.x) *cnt=0u;
  ds41_pv_body<false,true>(attn_sink, kv, o, q, topk_idxs, b, m, n, topk, scores, ds41_attn_kv_source{});
+}
+// Direct-KV single-launch QK+PV: reads packed FP8 SWA & FP4 global KV straight from caches and computes local_idx
+// inline without gather_at or gather_index. Bit-identical to ds41_attn_gather_at + ds41_attn_sparse_split.
+extern "C" __global__ void __launch_bounds__(256,1) ds41_qkpv_direct_kernel(const float* __restrict__ attn_sink,
+ bfloat16_t* o,const bfloat16_t* q,int b,int m,int n,int topk,float* scores,
+ unsigned* counts,const ds41_attn_kv_source fs){
+ ds41_qk_body<true,true>(q, nullptr, nullptr, scores, b, m, n, topk, fs);
+ __shared__ int last;
+ __threadfence();
+ __syncthreads();
+ unsigned* cnt=counts+blockIdx.x*gridDim.y+blockIdx.y;
+ if(!threadIdx.x) last=atomicAdd(cnt,1u)==gridDim.z-1;
+ __syncthreads();
+ if(!last) return;
+ __threadfence();
+ if(!threadIdx.x) *cnt=0u;
+ ds41_pv_body<true,true,true>(attn_sink, nullptr, o, q, nullptr, b, m, n, topk, scores, fs);
 }

@@ -61,6 +61,32 @@ __global__ void hcpost(const bf16*y,const bf16*h,const float*p,const float*c,bf1
  for(int a=0;a<4;++a)v[a]=__fmul_rn(c[row*16+a*4+j],__bfloat162float(h[(row*4+a)*K+k]));
  float sum=__fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(0.f,v[0]),v[1]),v[2]),v[3]);out[i]=__float2bfloat16_rn(__fadd_rn(__fmul_rn(p[row*4+j],__bfloat162float(y[row*K+k])),sum));
 }
+// 16-byte vectorized hcpost (K % 8 == 0, 16B aligned): identical per-element FP32 ops in identical order, 8x fewer transactions.
+__global__ void hcpost_vec8(const bf16*y,const bf16*h,const float*p,const float*c,bf16*out,int M,int K){DS41_PDL_WAIT();
+ const int K8=K>>3;
+ const int idx=blockIdx.x*blockDim.x+threadIdx.x;
+ if(idx>=M*4*K8)return;
+ const int row=idx/(4*K8), j=(idx/K8)%4, k8=idx%K8;
+ const float pj=p[row*4+j];
+ float ca[4];
+ #pragma unroll
+ for(int a=0;a<4;++a)ca[a]=c[row*16+a*4+j];
+ uint4 hv[4];
+ #pragma unroll
+ for(int a=0;a<4;++a)hv[a]=reinterpret_cast<const uint4*>(h)[(size_t(row*4+a)*K8)+k8];
+ const uint4 yv=reinterpret_cast<const uint4*>(y)[size_t(row)*K8+k8];
+ const bf16* yb=reinterpret_cast<const bf16*>(&yv);
+ uint4 ov; bf16* ob=reinterpret_cast<bf16*>(&ov);
+ #pragma unroll
+ for(int e=0;e<8;++e){
+  float v[4];
+  #pragma unroll
+  for(int a=0;a<4;++a)v[a]=__fmul_rn(ca[a],__bfloat162float(reinterpret_cast<const bf16*>(&hv[a])[e]));
+  float sum=__fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(0.f,v[0]),v[1]),v[2]),v[3]);
+  ob[e]=__float2bfloat16_rn(__fadd_rn(__fmul_rn(pj,__bfloat162float(yb[e])),sum));
+ }
+ reinterpret_cast<uint4*>(out)[idx]=ov;
+}
 __device__ float sum4(float v){v=__fadd_rn(v,__shfl_xor_sync(0xffffffff,v,2));return __fadd_rn(v,__shfl_xor_sync(0xffffffff,v,1));}
 __device__ float colsum4(float v){v=__fadd_rn(v,__shfl_xor_sync(0xffffffff,v,8));return __fadd_rn(v,__shfl_xor_sync(0xffffffff,v,4));}
 __global__ void sinkhorn(const float*m,const float*s,const float*b,float*pre,float*post,float*comb,int M,float eps,const float* rstd=nullptr){DS41_PDL_WAIT();
@@ -312,7 +338,16 @@ static inline cublasStatus_t ds41_same_stream(cublasHandle_t h,cudaStream_t st){
 extern "C" int ds41_dense_rms(const void*x,const void*w,void*y,int M,int K,float eps,cudaStream_t st){if(!x||!w||!y||M<1||M>8||K<128||K%4)return cudaErrorInvalidValue;
  int width,threads=geometry(M,K,width);rms<<<M,threads,0,st>>>((const bf16*)x,(const bf16*)w,(bf16*)y,M,K,eps,width);return cudaGetLastError();}
 extern "C" int ds41_dense_hc_pre(const void*h,const float*p,void*y,int M,int K,cudaStream_t st){if(!h||!p||!y||M<1||K<1)return cudaErrorInvalidValue;hcpre<<<(M*K+255)/256,256,0,st>>>((const bf16*)h,p,(bf16*)y,M,K);return cudaGetLastError();}
-extern "C" int ds41_dense_hc_post(const void*y,const void*h,const float*p,const float*c,void*out,int M,int K,cudaStream_t st){if(!y||!h||!p||!c||!out||M<1||K<1)return cudaErrorInvalidValue;hcpost<<<(M*4*K+255)/256,256,0,st>>>((const bf16*)y,(const bf16*)h,p,c,(bf16*)out,M,K);return cudaGetLastError();}
+extern "C" int ds41_dense_hc_post(const void*y,const void*h,const float*p,const float*c,void*out,int M,int K,cudaStream_t st){
+ if(!y||!h||!p||!c||!out||M<1||K<1)return cudaErrorInvalidValue;
+ static const bool vec8=[]{const char*e=std::getenv("DS41_HC_VEC8");return !(e&&e[0]=='0');}();
+ if(vec8&&(K%8)==0&&!((reinterpret_cast<uintptr_t>(y)|reinterpret_cast<uintptr_t>(h)|reinterpret_cast<uintptr_t>(out))&15)){
+  const int n=M*4*(K>>3);
+  hcpost_vec8<<<(n+255)/256,256,0,st>>>((const bf16*)y,(const bf16*)h,p,c,(bf16*)out,M,K);
+ }else{
+  hcpost<<<(M*4*K+255)/256,256,0,st>>>((const bf16*)y,(const bf16*)h,p,c,(bf16*)out,M,K);
+ }
+ return cudaGetLastError();}
 extern "C" int ds41_dense_hc_sinkhorn(const float*m,const float*s,const float*b,float*p,float*post,float*c,int M,float eps,cudaStream_t st){if(!m||!s||!b||!p||!post||!c||M<1)return cudaErrorInvalidValue;sinkhorn<<<M,32,0,st>>>(m,s,b,p,post,c,M,eps);return cudaGetLastError();}
 extern "C" int ds41_dense_f32_bf16(const float*x,const void*w,float*y,int M,int N,int K,cudaStream_t st){if(!x||!w||!y||M<1||M>8||N<1||K<1)return cudaErrorInvalidValue;f32linear<true><<<(N+3)/4,128,0,st>>>(x,w,y,M,N,K);return cudaGetLastError();}
 extern "C" int ds41_dense_f32(const float*x,const float*w,float*y,int M,int N,int K,cudaStream_t st){if(!x||!w||!y||M<1||M>8||N<1||K<1)return cudaErrorInvalidValue;f32linear<false><<<(N+3)/4,128,0,st>>>(x,w,y,M,N,K);return cudaGetLastError();}

@@ -580,6 +580,9 @@ class Native final : public Forward, public hotpath::GateEvidence {
   // s0ma change 152: ds41_attn_sparse_qkpv's counts (6 rows x 4 head groups), zeroed at load and left zeroed by it
   Device attn_counts{6*4*4};
   static bool qkpv_on(){static const bool v=[]{const char*e=std::getenv("DS41_ATTN_QKPV");return e&&e[0]=='1';}();return v;}
+  static bool decode_fused_gather_on(){static const bool v=[]{const char*e=std::getenv("DS41_ATTN_DECODE_FUSED_GATHER");return e&&e[0]=='1';}();return v;}
+  static bool fused_rope_rt_on(){static const bool v=[]{const char*e=std::getenv("DS41_ATTN_FUSED_ROPE_RT");return e&&e[0]=='1';}();return v;}
+  static bool fused_pack_ring_on(){static const bool v=[]{const char*e=std::getenv("DS41_ATTN_FUSED_PACK_RING");return e&&e[0]=='1';}();return v;}
   Device work_jobs{36*sizeof(ds41::GemmJob)}, work_up_jobs{36*sizeof(ds41::GemmJob)},
       work_down_jobs{36*sizeof(ds41::GemmJob)}, work_rows{36*4};
   std::array<std::vector<ds41::ExpertId>,40> previous_routes;
@@ -3335,34 +3338,48 @@ private:
     else if (shared_topk != k)
       throw std::runtime_error("shared index width mismatch");
     Global *g = owner < 0 ? nullptr : globals.at(owner).get();
-    if (pos == 0) {
-      upload(position_device, &pos, 8);
-      CK(ds41_attn_gather_prefill_at(
-          windows[l].p, RING, g ? g->kv.p : nullptr, g ? g->capacity : 0,
-          k ? top.as<int32_t>() : nullptr, k, position_device.as<int64_t>(), 1,
-          ratio, 1, gather.p, local_idx.as<int32_t>(), stream));
-    } else
-      CK(ds41_attn_gather(windows[l].p, RING, g ? g->kv.p : nullptr,
-                          g ? g->capacity : 0, k ? top.as<int32_t>() : nullptr,
-                          k, pos, 1, ratio, gather.p, local_idx.as<int32_t>(),
-                          stream));
     int columns = (pos == 0 ? 1 : 128) + k;
-    if (owner >= 0 && pos > 0 && qkpv_on())   // s0ma change 152: one launch, the same values
-      CK(ds41_attn_sparse_qkpv(
-          q.p, gather.p, w(p + ".attn_sink").data.as<float>(),
-          local_idx.as<int32_t>(), o.p, attn_scores.as<float>(), attn_counts.as<unsigned>(), 1, columns, 16,
+    if (owner >= 0 && pos > 0 && k > 0 && decode_fused_gather_on()) {
+      ds41_attn_kv_source src{windows[l].p, RING, g ? g->kv.p : nullptr,
+                              g ? g->capacity : 0, top.as<int32_t>(), k,
+                              pos, nullptr, ratio, 128, 0};
+      CK(ds41_attn_sparse_qkpv_direct(
+          q.p, &src, w(p + ".attn_sink").data.as<float>(), o.p,
+          attn_scores.as<float>(), attn_counts.as<unsigned>(), 1, columns, 16,
           stream));
-    else if (owner >= 0 && pos > 0)
-      CK(ds41_attn_sparse_split(
-          q.p, gather.p, w(p + ".attn_sink").data.as<float>(),
-          local_idx.as<int32_t>(), o.p, attn_scores.as<float>(), 1, columns, 16,
-          stream));
-    else
-      CK(ds41_attn_sparse(q.p, gather.p, w(p + ".attn_sink").data.as<float>(),
-                          local_idx.as<int32_t>(), o.p, 1, columns, 16,
-                          stream));
-    apply_rope(o, 64, 512, l, pos, true);
-    CK(ds41_attn_roundtrip(o.p, 1, 32768, DS41_SWA_FP8, stream));
+    } else {
+      if (pos == 0) {
+        upload(position_device, &pos, 8);
+        CK(ds41_attn_gather_prefill_at(
+            windows[l].p, RING, g ? g->kv.p : nullptr, g ? g->capacity : 0,
+            k ? top.as<int32_t>() : nullptr, k, position_device.as<int64_t>(), 1,
+            ratio, 1, gather.p, local_idx.as<int32_t>(), stream));
+      } else
+        CK(ds41_attn_gather(windows[l].p, RING, g ? g->kv.p : nullptr,
+                            g ? g->capacity : 0, k ? top.as<int32_t>() : nullptr,
+                            k, pos, 1, ratio, gather.p, local_idx.as<int32_t>(),
+                            stream));
+      if (owner >= 0 && pos > 0 && qkpv_on())   // s0ma change 152: one launch, the same values
+        CK(ds41_attn_sparse_qkpv(
+            q.p, gather.p, w(p + ".attn_sink").data.as<float>(),
+            local_idx.as<int32_t>(), o.p, attn_scores.as<float>(), attn_counts.as<unsigned>(), 1, columns, 16,
+            stream));
+      else if (owner >= 0 && pos > 0)
+        CK(ds41_attn_sparse_split(
+            q.p, gather.p, w(p + ".attn_sink").data.as<float>(),
+            local_idx.as<int32_t>(), o.p, attn_scores.as<float>(), 1, columns, 16,
+            stream));
+      else
+        CK(ds41_attn_sparse(q.p, gather.p, w(p + ".attn_sink").data.as<float>(),
+                            local_idx.as<int32_t>(), o.p, 1, columns, 16,
+                            stream));
+    }
+    if (fused_rope_rt_on())
+      CK(ds41_attn_inv_rope_roundtrip_f8(o.p, freqs(l, pos), 1, stream));
+    else {
+      apply_rope(o, 64, 512, l, pos, true);
+      CK(ds41_attn_roundtrip(o.p, 1, 32768, DS41_SWA_FP8, stream));
+    }
     graph(p + ".output", [&] {
       if (!dense_wo_a(p, o.p, wo.p, 1))   // s0ma change 34: Sero's wo_a slices when loaded
         CK(ds41_dense_cublas(blas, o.p, woa_weight(p + ".wo_a"), wo.p, 1,

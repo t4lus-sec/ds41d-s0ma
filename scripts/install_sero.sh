@@ -246,8 +246,8 @@ if (( BUILD_MTP_K2 )); then
       else
         python3.12 -m venv "$EXL_VENV"
       fi
-      "$EXL_VENV/bin/pip" install --quiet torch --index-url https://download.pytorch.org/whl/cu130
-      "$EXL_VENV/bin/pip" install --quiet exllamav3 safetensors numpy
+      "$EXL_VENV/bin/pip" install --disable-pip-version-check torch --index-url https://download.pytorch.org/whl/cu130
+      "$EXL_VENV/bin/pip" install --disable-pip-version-check exllamav3 safetensors numpy
     fi
     "$EXL_VENV/bin/python" "$ROOT/scripts/mtp_bank.py" quantize "$MTP_DIR" --weights "$WEIGHTS" --k 2
   fi

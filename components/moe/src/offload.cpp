@@ -1,13 +1,17 @@
 #include "ds41/offload.hpp"
 #include "ds41/gds_reader.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cmath>
 #include <deque>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <iomanip>
+#include <iostream>
 #include <map>
 #include <mutex>
 #include <set>
@@ -96,6 +100,154 @@ struct OffloadStore::Impl {
         return vram+voff(slot);
     }
     size_t hoff(size_t slot)const{return host_offsets.empty()?slot*slot_bytes:host_offsets[slot];}
+    // Pressure-driven dynamic chunked pinned host RAM tier (DS41_HOST_PAGEABLE=1):
+    // Reserves virtual mmap up front with 0 physical RAM and registers 256 MiB 2 MiB-hugepage chunks
+    // on demand via cudaHostRegister (full pinned PCIe DMA speed). Whenever /proc/meminfo MemAvailable
+    // drops below DS41_RAM_LOW_GIB (default 10 GiB), releases cold chunks via SlotPool::lend()
+    // (rescuing hot experts) + cudaHostUnregister + madvise(MADV_DONTNEED) back to Linux.
+    struct HostChunk { size_t offset=0, bytes=0; uint8_t cls=0; bool active=false; std::vector<size_t> slots; };
+    bool pageable_host=false;
+    uint64_t ram_low_bytes=0, ram_target_bytes=0;
+    std::vector<HostChunk> host_chunks;
+    std::atomic<bool> ram_pressure{false}, pager_busy{false};
+    std::atomic<size_t> parked_chunks{0};
+    std::mutex pager_m;
+    std::condition_variable pager_cv;
+    bool pager_stop=false;
+    std::thread pager_thread;
+    static uint64_t gib_knob(const char* name, uint64_t def_gib) {
+        const char* v=std::getenv(name);
+        if(!v || !*v)return def_gib*(1ULL<<30);
+        char* end=nullptr;const double g=std::strtod(v,&end);
+        if(*end || !(g>=0.0) || g>1024.0)throw std::invalid_argument(std::string(name)+" must be 0..1024");
+        return uint64_t(g*double(1ULL<<30));
+    }
+    static uint64_t mem_available_bytes() {
+        std::ifstream f("/proc/meminfo");
+        std::string key;uint64_t val=0;std::string unit;
+        while(f>>key>>val>>unit)if(key=="MemAvailable:")return val*1024ULL;
+        return UINT64_MAX;
+    }
+    bool activate_chunk(size_t idx) {
+        auto& ch=host_chunks[idx];
+        if(ch.active || !host_arena || !host_pool)return false;
+        try {
+            host_arena->register_range(ch.offset,ch.bytes);
+        } catch(const std::exception& e) {
+            std::cerr<<"host paging: chunk "<<idx<<" register failed ("<<e.what()<<"); staying parked\n";
+            ram_pressure.store(true,std::memory_order_release);
+            return false;
+        }
+        for(size_t s:ch.slots)host_pool->set_lent(s,false);
+        ch.active=true;
+        if(parked_chunks.load(std::memory_order_relaxed)>0)parked_chunks.fetch_sub(1,std::memory_order_release);
+        return true;
+    }
+    bool activate_class_chunk(uint8_t cls) {
+        for(size_t i=0;i<host_chunks.size();++i)
+            if(!host_chunks[i].active && host_chunks[i].cls==cls)return activate_chunk(i);
+        return false;
+    }
+    void reclaim_host_ram() {
+        if(!pageable_host || !host_pool || !host_arena || !ram_low_bytes || host_chunks.empty())return;
+        const uint64_t avail=mem_available_bytes();
+        if(avail>=ram_target_bytes){ram_pressure.store(false,std::memory_order_release);return;}
+        ram_pressure.store(true,std::memory_order_release);
+        if(copy)ck(cudaStreamSynchronize(copy));
+        if(pcopy)ck(cudaStreamSynchronize(pcopy));
+        if(demote_stream)ck(cudaStreamSynchronize(demote_stream));
+        collect(false);
+        const uint64_t want=std::clamp<uint64_t>((ram_target_bytes-avail)+(512ULL<<20),512ULL<<20,16ULL<<30);
+        std::array<size_t,256> active_cls{};
+        for(const auto& ch:host_chunks)if(ch.active)++active_cls[ch.cls];
+        uint64_t freed=0;
+        size_t released=0, moved_n=0, dropped_n=0;
+        auto chunk_busy=[&](const HostChunk& ch){
+            for(size_t s:ch.slots)if(host_pool->busy(s))return true;
+            return false;
+        };
+        for(int pass=0;pass<2 && freed<want;++pass){
+            for(;;){
+                if(freed>=want)break;
+                size_t best=SIZE_MAX, best_cls_cnt=0;
+                for(size_t i=host_chunks.size();i-- >0;){
+                    const auto& ch=host_chunks[i];
+                    if(!ch.active)continue;
+                    if(pass==0 && active_cls[ch.cls]<=1)continue;
+                    if(chunk_busy(ch))continue;
+                    if(active_cls[ch.cls]>best_cls_cnt){best_cls_cnt=active_cls[ch.cls];best=i;}
+                }
+                if(best==SIZE_MAX)break;
+                auto& ch=host_chunks[best];
+                std::vector<ExpertId> dropped;
+                const auto moves=host_pool->lend(ch.slots,dropped);
+                for(const auto& m:moves){
+                    std::memcpy(static_cast<char*>(host_arena->data())+hoff(m.to),
+                                static_cast<const char*>(host_arena->data())+hoff(m.from),
+                                records.at(m.id).bytes);
+                    if(m.evicted>=0){
+                        host.erase(ExpertId(m.evicted));
+                        host_prefetched.erase(ExpertId(m.evicted));
+                        ++counters.ram.evictions;
+                    }
+                    host[m.id]=hoff(m.to);
+                }
+                for(auto id:dropped){
+                    host.erase(id);
+                    host_prefetched.erase(id);
+                    ++counters.ram.evictions;
+                }
+                host_arena->unregister_range(ch.offset,ch.bytes);
+                ch.active=false;
+                --active_cls[ch.cls];
+                freed+=ch.bytes;
+                ++released;
+                moved_n+=moves.size();
+                dropped_n+=dropped.size();
+            }
+        }
+        size_t active_n=0, parked_n=0;
+        for(const auto& ch:host_chunks)++(ch.active?active_n:parked_n);
+        parked_chunks.store(parked_n,std::memory_order_release);
+        if(released){
+            const uint64_t after=mem_available_bytes();
+            std::cerr<<std::fixed<<std::setprecision(1)
+                     <<"host paging: MemAvailable "<<double(avail)/(1ULL<<30)<<" GiB < "<<double(ram_low_bytes)/(1ULL<<30)
+                     <<" GiB -> released "<<released<<" chunks ("<<double(freed)/(1ULL<<30)
+                     <<" GiB via cudaHostUnregister + MADV_DONTNEED; moved "<<moved_n<<" hot, dropped "<<dropped_n
+                     <<" cold); MemAvailable now "<<double(after)/(1ULL<<30)<<" GiB ("<<active_n
+                     <<" active chunks, "<<parked_n<<" parked, "<<host.size()<<" RAM resident)\n";
+        }
+    }
+    void restore_host_ram() {
+        if(!pageable_host || !host_pool || !host_arena || host_chunks.empty())return;
+        if(mem_available_bytes()<ram_target_bytes+(4ULL<<30))return;
+        ram_pressure.store(false,std::memory_order_release);
+        std::array<size_t,256> active_cls{};
+        for(const auto& ch:host_chunks)if(ch.active)++active_cls[ch.cls];
+        size_t restored=0;
+        for(size_t step=0;step<4;++step){
+            if(mem_available_bytes()<ram_target_bytes+(2ULL<<30))break;
+            size_t best=SIZE_MAX, best_cnt=SIZE_MAX;
+            for(size_t i=0;i<host_chunks.size();++i){
+                const auto& ch=host_chunks[i];
+                if(ch.active)continue;
+                if(active_cls[ch.cls]<best_cnt){best_cnt=active_cls[ch.cls];best=i;}
+            }
+            if(best==SIZE_MAX)break;
+            if(!activate_chunk(best))break;
+            ++active_cls[host_chunks[best].cls];
+            ++restored;
+        }
+        if(restored){
+            size_t active_n=0, parked_n=0;
+            for(const auto& ch:host_chunks)++(ch.active?active_n:parked_n);
+            parked_chunks.store(parked_n,std::memory_order_release);
+            std::cerr<<std::fixed<<std::setprecision(1)
+                     <<"host paging: restored "<<restored<<" chunks ("<<active_n<<" active, "<<parked_n
+                     <<" parked; MemAvailable "<<double(mem_available_bytes())/(1ULL<<30)<<" GiB)\n";
+        }
+    }
     uint8_t* vram=nullptr;
     DeviceExpert* table=nullptr;
     uint32_t* ready=nullptr;
@@ -244,6 +396,25 @@ struct OffloadStore::Impl {
             slot_bytes=std::max(slot_bytes,(r.bytes+4095)/4096*4096);
         }
         if(!std::isfinite(cfg.refill_gbps) || cfg.refill_gbps<=0)throw std::invalid_argument("refill rate");
+        pageable_host=flag("DS41_HOST_PAGEABLE");
+        auto build_host_chunks=[&](uint8_t cls,size_t count,size_t cb){
+            constexpr size_t CHUNK_ALIGN=2ULL<<20, CHUNK_TARGET=256ULL<<20;
+            const size_t per=std::max<size_t>(1,CHUNK_TARGET/cb);
+            for(size_t done=0;done<count;){
+                const size_t cnt=std::min(per,count-done);
+                host_total=(host_total+CHUNK_ALIGN-1)&~(CHUNK_ALIGN-1);
+                HostChunk ch;ch.offset=host_total;ch.cls=cls;ch.slots.reserve(cnt);
+                for(size_t k=0;k<cnt;++k){
+                    ch.slots.push_back(host_offsets.size());
+                    host_offsets.push_back(host_total);
+                    host_total+=cb;
+                }
+                host_total=(host_total+CHUNK_ALIGN-1)&~(CHUNK_ALIGN-1);
+                ch.bytes=host_total-ch.offset;
+                host_chunks.push_back(std::move(ch));
+                done+=cnt;
+            }
+        };
         vram_total=slot_bytes*cfg.slots;host_slot_count=cfg.host_budget_bytes/slot_bytes;host_total=cfg.host_budget_bytes;
         if(!cfg.class_bytes.empty()) {
             const size_t n=cfg.class_bytes.size();
@@ -276,13 +447,21 @@ struct OffloadStore::Impl {
                     }
                     vram_offsets.push_back(vram_total);vram_total+=cfg.class_bytes[c];
                 }
-                for(size_t j=0;j<cfg.class_host_slots[c];++j){host_offsets.push_back(host_total);host_total+=cfg.class_bytes[c];hc.push_back(uint8_t(c));}
+                if(pageable_host){
+                    build_host_chunks(uint8_t(c),cfg.class_host_slots[c],cfg.class_bytes[c]);
+                    for(size_t j=0;j<cfg.class_host_slots[c];++j)hc.push_back(uint8_t(c));
+                } else {
+                    for(size_t j=0;j<cfg.class_host_slots[c];++j){host_offsets.push_back(host_total);host_total+=cfg.class_bytes[c];hc.push_back(uint8_t(c));}
+                }
             }
             host_slot_count=hc.size();
             pool.classes(vc,ec);
             if(host_slot_count){host_pool=std::make_unique<SlotPool>(host_slot_count,cfg.host_recent_window,cfg.host_decay_interval,cfg.distinct_lfu);host_pool->classes(hc,ec);}
         }
-        else if(host_slot_count)host_pool=std::make_unique<SlotPool>(host_slot_count,cfg.host_recent_window,cfg.host_decay_interval,cfg.distinct_lfu);
+        else if(host_slot_count){
+            if(pageable_host){host_total=0;build_host_chunks(0,host_slot_count,slot_bytes);}
+            host_pool=std::make_unique<SlotPool>(host_slot_count,cfg.host_recent_window,cfg.host_decay_interval,cfg.distinct_lfu);
+        }
         if(cfg.lend_slots && cfg.class_bytes.empty())throw std::invalid_argument("lendable slots need slot classes");
         policy_options={flag("DS41_MOE_DECAY256"),flag("DS41_MOE_DRIFT_0_50"),flag("DS41_MOE_FAST_MINIMA")};
         // Opt-in chunk-level NVMe->H2D pipelining: upload each O_DIRECT chunk as it lands; publish the slot
@@ -347,6 +526,26 @@ struct OffloadStore::Impl {
         }
         entries=std::make_unique<HostBuffer>(expert_count*sizeof(DeviceExpert),true);
         generations=std::make_unique<HostBuffer>(cfg.slots*sizeof(uint32_t),true);
+        if(pageable_host && host_pool && !host_chunks.empty()){
+            ram_low_bytes=gib_knob("DS41_RAM_LOW_GIB",10);
+            ram_target_bytes=gib_knob("DS41_RAM_TARGET_GIB",14);
+            if(ram_low_bytes && ram_target_bytes<ram_low_bytes+(2ULL<<30))ram_target_bytes=ram_low_bytes+(2ULL<<30);
+            host_arena=std::make_shared<HostBuffer>(host_total,false);
+            for(const auto& ch:host_chunks)for(size_t s:ch.slots)host_pool->set_lent(s,true);
+            parked_chunks.store(host_chunks.size(),std::memory_order_release);
+            // Activate 1 initial 256 MiB pinned chunk per slot class so every class is immediately usable.
+            std::array<bool,256> seeded_cls{};
+            for(size_t i=0;i<host_chunks.size();++i){
+                const uint8_t cls=host_chunks[i].cls;
+                if(seeded_cls[cls])continue;
+                if(ram_low_bytes && mem_available_bytes()<ram_low_bytes)break;
+                if(activate_chunk(i))seeded_cls[cls]=true;
+            }
+            std::cerr<<std::fixed<<std::setprecision(1)
+                     <<"host paging: dynamic chunked pinned RAM tier ON (256 MiB hugepage slabs; "
+                     <<host_chunks.size()<<" chunks, low="<<double(ram_low_bytes)/(1ULL<<30)
+                     <<" GiB, target="<<double(ram_target_bytes)/(1ULL<<30)<<" GiB)\n";
+        }
         worker=std::thread([this]{
             cudaError_t set_device=cudaSetDevice(device);
             if(set_device!=cudaSuccess) fail(std::make_exception_ptr(std::runtime_error(cudaGetErrorString(set_device))));
@@ -376,9 +575,37 @@ struct OffloadStore::Impl {
                 f();
             }
         });
+        if(pageable_host && host_pool && ram_low_bytes && !host_chunks.empty()){
+            pager_thread=std::thread([this]{
+                std::unique_lock<std::mutex> lk(pager_m);
+                while(!pager_stop){
+                    pager_cv.wait_for(lk,std::chrono::milliseconds(100),[this]{return pager_stop;});
+                    if(pager_stop)break;
+                    lk.unlock();
+                    const uint64_t avail=mem_available_bytes();
+                    if(avail<ram_low_bytes){
+                        ram_pressure.store(true,std::memory_order_release);
+                        if(!pager_busy.exchange(true)){
+                            try{submit([this]{struct Reset{std::atomic<bool>& b;~Reset(){b.store(false,std::memory_order_release);}} g{pager_busy};reclaim_host_ram();});}
+                            catch(...){pager_busy.store(false,std::memory_order_release);}
+                        }
+                    } else if(avail>=ram_target_bytes+(4ULL<<30) && parked_chunks.load(std::memory_order_acquire)>0){
+                        ram_pressure.store(false,std::memory_order_release);
+                        if(!pager_busy.exchange(true)){
+                            try{submit([this]{struct Reset{std::atomic<bool>& b;~Reset(){b.store(false,std::memory_order_release);}} g{pager_busy};restore_host_ram();},0);}
+                            catch(...){pager_busy.store(false,std::memory_order_release);}
+                        }
+                    } else if(avail>=ram_target_bytes){
+                        ram_pressure.store(false,std::memory_order_release);
+                    }
+                    lk.lock();
+                }
+            });
+        }
         guard.active=false;
     }
     ~Impl() {
+        if(pager_thread.joinable()){{std::lock_guard<std::mutex> l(pager_m);pager_stop=true;}pager_cv.notify_all();pager_thread.join();}
         if(spec_thread.joinable()){{std::lock_guard<std::mutex> l(spec_m);spec_stop=true;}spec_cv.notify_all();spec_thread.join();}
         {std::lock_guard<std::mutex> lock(mutex);stopping=true;}cv.notify_one();
         if(worker.joinable())worker.join();
@@ -389,6 +616,7 @@ struct OffloadStore::Impl {
         if(!live.empty() || error())cudaDeviceSynchronize();
         for(auto& r:host_retired){cudaEventSynchronize(r.event);cudaEventDestroy(r.event);}
         for(auto& d:draining){cudaEventSynchronize(d.event);cudaEventDestroy(d.event);}
+        for(auto& r:rescuing){cudaEventSynchronize(r.event);cudaEventDestroy(r.event);}
         clear_device();
     }
     void clear_device() noexcept {
@@ -397,6 +625,9 @@ struct OffloadStore::Impl {
         if(pcopy)cudaStreamSynchronize(pcopy);
         if(mapping)cudaStreamSynchronize(mapping);
         if(demote_stream){cudaStreamSynchronize(demote_stream);cudaStreamDestroy(demote_stream);demote_stream=nullptr;}
+        if(pageable_host && host_arena){
+            for(auto& ch:host_chunks)if(ch.active){host_arena->unregister_range(ch.offset,ch.bytes);ch.active=false;}
+        }
         if(speculative_done)cudaEventDestroy(speculative_done);
         if(copy_idle)cudaEventDestroy(copy_idle);
         copy_idle=nullptr;
@@ -418,7 +649,7 @@ struct OffloadStore::Impl {
         if(mapping)cudaStreamDestroy(mapping);
         vram=nullptr;table=nullptr;ready=nullptr;copy=nullptr;mapping=nullptr;
     }
-    template<class F> auto submit(F f,int priority=-1) {
+    template<class F> auto submit(F f,int priority=-1) -> std::future<decltype(f())> {
         using R=decltype(f());
         auto task=std::make_shared<std::packaged_task<R()>>([this,f=std::move(f),priority]() mutable -> R {
             auto e=error();if(e && priority<0)std::rethrow_exception(e);
@@ -822,9 +1053,16 @@ struct OffloadStore::Impl {
     }
     int admit_host(ExpertId id,bool speculative,std::vector<SlotPool::Allocation>* hold=nullptr){
         if(!host_pool)return -1;
+        if(pageable_host && ram_pressure.load(std::memory_order_acquire)){++counters.ram_admission_blocked;return -1;}
         struct Timed{Stats& c;Clock::time_point t;~Timed(){c.admit_ns+=ns(Clock::now()-t);}} timed{counters,Clock::now()};   // s0ma change 65
         std::vector<SlotPool::Allocation> a;
-        try{a=host_pool->acquire({id},true);}catch(const std::runtime_error&){++counters.ram_admission_blocked;return -1;}
+        try{a=host_pool->acquire({id},true);}catch(const std::runtime_error&){
+            const int cls=host_pool->class_of(id);
+            const uint8_t c=cls>=0?uint8_t(cls):uint8_t(0);
+            if(pageable_host && placed && (!ram_low_bytes || mem_available_bytes()>=ram_target_bytes+(512ULL<<20)) && activate_class_chunk(c)){
+                try{a=host_pool->acquire({id},true);}catch(const std::runtime_error&){++counters.ram_admission_blocked;return -1;}
+            } else {++counters.ram_admission_blocked;return -1;}
+        }
         if(policy_audit.is_open())audit_ram.insert(audit_ram.end(),a.begin(),a.end());
         auto v=a.front();
         if(!v.hit){
@@ -1023,10 +1261,31 @@ void OffloadStore::pin_host(std::vector<ExpertId> ids) {
             try{impl_->reader.stream_mixed(refs,{},fixed,{},{},impl_->cfg.io_chunk_bytes);}catch(...){impl_->fail(std::current_exception());throw;}
             refs.clear();fixed.clear();
         };
+        size_t seeded_n=0;
         for(auto id:distinct){
-            bool hit=impl_->host.count(id);int slot=impl_->admit_host(id,false);
+            bool hit=impl_->host.count(id);
+            int slot=impl_->admit_host(id,false);
+            if(slot<0 && impl_->pageable_host){
+                const int cls=impl_->host_pool->class_of(id);
+                const uint8_t c=cls>=0?uint8_t(cls):uint8_t(0);
+                const uint64_t avail=Impl::mem_available_bytes();
+                const bool can_grow=!impl_->cfg.dynamic_host || !impl_->ram_low_bytes || avail>=impl_->ram_target_bytes+(256ULL<<20);
+                if(can_grow && impl_->activate_class_chunk(c)){
+                    slot=impl_->admit_host(id,false);
+                } else if(impl_->cfg.dynamic_host){
+                    flush();
+                    size_t active_n=0, parked_n=0;
+                    for(const auto& ch:impl_->host_chunks)++(ch.active?active_n:parked_n);
+                    std::cerr<<std::fixed<<std::setprecision(1)
+                             <<"host paging: paused startup seeding at "<<seeded_n<<"/"<<distinct.size()
+                             <<" experts (MemAvailable "<<double(avail)/(1ULL<<30)<<" GiB < target "
+                             <<double(impl_->ram_target_bytes)/(1ULL<<30)<<" GiB; "<<active_n
+                             <<" active pinned chunks, "<<parked_n<<" parked; rest served on demand from NVMe)\n";
+                    return;
+                }
+            }
             if(slot<0)throw std::runtime_error("pinned host budget exceeded");
-            impl_->host_pool->pin(id);
+            impl_->host_pool->pin(id);++seeded_n;
             if(!hit){refs.push_back(&impl_->records.at(id));fixed.push_back(static_cast<char*>(impl_->host_arena->data())+impl_->hoff(size_t(slot)));}
             if(refs.size()==64)flush();
         }

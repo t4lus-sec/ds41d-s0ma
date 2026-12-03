@@ -1822,8 +1822,9 @@ std::vector<PrefillResult> prefill_multi(const std::vector<PrefillGroup>& groups
         CK(cudaStreamSynchronize(stream));
       }
     }
+    static const bool pageable_host_prefill=[]{const char*v=std::getenv("DS41_HOST_PAGEABLE");return v&&v[0]=='1';}();
     if(!residency_before.empty()&&vram_admit_used) {
-    } else if(!residency_before.empty()&&admit_used) {
+    } else if(!residency_before.empty()&&(admit_used||pageable_host_prefill)) {
       const auto after=p_residency(*experts);
       for(size_t i=0;i<after.size()&&i<residency_before.size();++i)
         if((after[i]&1)!=(residency_before[i]&1))throw std::runtime_error("prefill changed decode VRAM membership");
@@ -2136,9 +2137,11 @@ PrefillResult prefill(const std::vector<int>& input,const PrefillOptions& option
     }
     mark("head");
     // s0ma change 57: a prompt that admitted experts into RAM changed RAM membership on purpose; VRAM's must still hold
+    // With DS41_HOST_PAGEABLE=1, the background RAM pager may also release cold RAM slabs during prefill.
+    static const bool pageable_host_prefill2=[]{const char*v=std::getenv("DS41_HOST_PAGEABLE");return v&&v[0]=='1';}();
     if(!residency_before.empty()&&vram_admit_used) {
       // s0ma change 60: a prompt that admitted experts into VRAM changed both tiers on purpose
-    } else if(!residency_before.empty()&&admit_used) {
+    } else if(!residency_before.empty()&&(admit_used||pageable_host_prefill2)) {
       const auto after=p_residency(*experts);
       for(size_t i=0;i<after.size()&&i<residency_before.size();++i)
         if((after[i]&1)!=(residency_before[i]&1))throw std::runtime_error("prefill changed decode VRAM membership");

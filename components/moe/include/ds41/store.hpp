@@ -210,6 +210,9 @@ public:
     void* data() const { return data_; }
     void* device_data() const { return device_; }
     size_t size() const { return bytes_; }
+    bool registered() const { return registered_; }
+    void register_range(size_t offset, size_t len) const;
+    void unregister_range(size_t offset, size_t len) const noexcept;
 private:
     void *data_ = nullptr, *device_ = nullptr;
     size_t bytes_ = 0;

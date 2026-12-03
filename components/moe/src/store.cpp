@@ -381,10 +381,12 @@ HostBuffer::HostBuffer(size_t bytes, bool reg) : registered_(reg) {
     size_t tail = base + bytes_ + huge - aligned - bytes_;
     if (tail) munmap(reinterpret_cast<void*>(aligned + bytes_), tail);
     data_ = reinterpret_cast<void*>(aligned);
-    madvise(data_, bytes_, MADV_HUGEPAGE);
-    // Fault before registration, while THP can still coalesce. Report actual
-    // AnonHugePages externally; MADV_HUGEPAGE is a request, not a guarantee.
-    std::memset(data_, 0, bytes_);
+    if (reg) {
+        madvise(data_, bytes_, MADV_HUGEPAGE);
+        // Fault before registration, while THP can still coalesce. Report actual
+        // AnonHugePages externally; MADV_HUGEPAGE is a request, not a guarantee.
+        std::memset(data_, 0, bytes_);
+    }
     device_ = data_;
     if (reg) {
 #ifdef DS41_CUDA
@@ -396,6 +398,30 @@ HostBuffer::HostBuffer(size_t bytes, bool reg) : registered_(reg) {
         throw std::runtime_error("CUDA registration requested from CPU-only build");
 #endif
     }
+}
+void HostBuffer::register_range(size_t offset, size_t len) const {
+    if (registered_) return;
+    if (!data_ || !len || (offset & 4095ULL) || (len & 4095ULL) || offset > bytes_ || len > bytes_ - offset)
+        throw std::invalid_argument("host buffer register_range bounds/alignment");
+    char* p = static_cast<char*>(data_) + offset;
+    madvise(p, len, MADV_HUGEPAGE);
+    std::memset(p, 0, len);
+#ifdef DS41_CUDA
+    auto rc = cudaHostRegister(p, len, cudaHostRegisterMapped);
+    if (rc != cudaSuccess) {
+        (void)cudaGetLastError();
+        madvise(p, len, MADV_DONTNEED);
+        throw std::runtime_error(cudaGetErrorString(rc));
+    }
+#endif
+}
+void HostBuffer::unregister_range(size_t offset, size_t len) const noexcept {
+    if (registered_ || !data_ || !len || offset > bytes_ || len > bytes_ - offset) return;
+    char* p = static_cast<char*>(data_) + offset;
+#ifdef DS41_CUDA
+    if (cudaHostUnregister(p) != cudaSuccess) (void)cudaGetLastError();
+#endif
+    madvise(p, len, MADV_DONTNEED);
 }
 HostBuffer::~HostBuffer() {
 #ifdef DS41_CUDA

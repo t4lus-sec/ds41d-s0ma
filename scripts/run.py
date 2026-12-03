@@ -138,6 +138,12 @@ ENGINE_ENV = {
     # tokens; ~235 MiB each), served at once by the engine's scheduler: one request of the best priority alone runs
     # the single-stream step, several of the same priority share multi-conversation steps. =1: one at a time
     'DS41_LIVE_SLOTS': '4',
+    # Pressure-driven dynamic pinned host RAM tier: reserves virtual mmap and pins 256 MiB
+    # hugepage chunks on demand up to MemAvailable >= DS41_RAM_TARGET_GIB, and automatically
+    # releases cold chunks via cudaHostUnregister + MADV_DONTNEED when MemAvailable < DS41_RAM_LOW_GIB.
+    'DS41_HOST_PAGEABLE': '1',
+    'DS41_RAM_LOW_GIB': '10',
+    'DS41_RAM_TARGET_GIB': '14',
 }
 # GPUDirect Storage: NVMe misses during decode are read straight into their VRAM slot (docs/gds.md).
 GDS_ENV = {'DS41_MOE_GDS': '1', 'CUFILE_USE_PCIP2PDMA': 'true'}
@@ -413,6 +419,12 @@ def environment(cfg, render=True):
         env.setdefault('DS41_VRAM_RESERVE_GIB', f'{config_reserve_gib(cfg):.2f}')
     if cfg.get('memory_adapter'):
         env.setdefault('DS41_MEMORY_ADAPTER', str(cfg['memory_adapter']))
+    if 'host_pageable' in cfg:
+        env['DS41_HOST_PAGEABLE'] = '1' if cfg['host_pageable'] else '0'
+    if 'ram_low_gib' in cfg:
+        env['DS41_RAM_LOW_GIB'] = str(cfg['ram_low_gib'])
+    if 'ram_target_gib' in cfg:
+        env['DS41_RAM_TARGET_GIB'] = str(cfg['ram_target_gib'])
     if cfg.get('experts') in ('k2', 'mixed', 'sero'):
         env.update(K2_ENV)
     if cfg.get('experts') == 'sero':
@@ -596,6 +608,13 @@ def conversations_tag(cfg, env):
     return hashlib.sha256('\n'.join(p for p in parts if p).encode()).hexdigest()
 
 
+def pageable_host(cfg):
+    try:
+        return environment(cfg, render=False).get('DS41_HOST_PAGEABLE', '0') == '1'
+    except (ValueError, OSError):
+        return False
+
+
 def live_slots(cfg):
     try:
         return max(1, min(8, int(environment(cfg, render=False).get('DS41_LIVE_SLOTS', '1'))))
@@ -659,14 +678,26 @@ def preflight(cfg):
     if tier < MIN_HOST_GIB:
         raise RuntimeError(f'The expert placement needs a RAM tier of at least {MIN_HOST_GIB} GiB '
                            f'(this machine allows {tier}): 128 GB of RAM is the minimum')
-    if mem['MemAvailable'] < (tier + 4) * GIB:
-        raise RuntimeError(f'Need {tier + 4} GiB available RAM for a {tier} GiB pinned expert tier; '
-                           f'{mem["MemAvailable"] / GIB:.1f} GiB is available')
-    if not Path('/sys/fs/cgroup/cgroup.controllers').exists():
-        raise RuntimeError('cgroup v2 is required to enforce MemorySwapMax=0')
+    env = environment(cfg, render=False)
+    pageable = env.get('DS41_HOST_PAGEABLE', '0') == '1'
+    if pageable:
+        target_gib = float(env.get('DS41_RAM_TARGET_GIB', '14'))
+        low_gib = float(env.get('DS41_RAM_LOW_GIB', '10'))
+        need_avail = max(18, math.ceil(target_gib) + 4)
+        if mem['MemAvailable'] < need_avail * GIB:
+            raise RuntimeError(f'Need at least {need_avail} GiB available RAM for a pageable expert tier; '
+                               f'{mem["MemAvailable"] / GIB:.1f} GiB is available')
+        tier_desc = f'{tier} GiB dynamic-paged RAM tier (low={low_gib:g} GiB, target={target_gib:g} GiB)'
+    else:
+        if mem['MemAvailable'] < (tier + 4) * GIB:
+            raise RuntimeError(f'Need {tier + 4} GiB available RAM for a {tier} GiB pinned expert tier; '
+                               f'{mem["MemAvailable"] / GIB:.1f} GiB is available')
+        if not Path('/sys/fs/cgroup/cgroup.controllers').exists():
+            raise RuntimeError('cgroup v2 is required to enforce MemorySwapMax=0')
+        tier_desc = f'{tier} GiB pinned RAM tier'
     mode = ('GDS P2P' + (' + mountinfo shim' if mount_needs_shim(Path(cfg['weights'])) else '')) if gds(cfg) \
         else 'host bounce (GDS off; see docs/gds.md)'
-    print(f'Preflight passed: idle RTX PRO 6000, {tier} GiB RAM tier, NVMe reads: {mode}.', flush=True)
+    print(f'Preflight passed: idle RTX PRO 6000, {tier_desc}, NVMe reads: {mode}.', flush=True)
 
 
 def evict_page_cache(path):
@@ -685,9 +716,10 @@ def evict_page_cache(path):
 
 
 def serve(cfg):
-    cgroup = Path('/sys/fs/cgroup') / Path('/proc/self/cgroup').read_text().strip().split('::')[1].lstrip('/')
-    if (cgroup / 'memory.swap.max').read_text().strip() != '0':
-        raise RuntimeError('Refusing to pin experts without effective memory.swap.max=0')
+    if not pageable_host(cfg):
+        cgroup = Path('/sys/fs/cgroup') / Path('/proc/self/cgroup').read_text().strip().split('::')[1].lstrip('/')
+        if (cgroup / 'memory.swap.max').read_text().strip() != '0':
+            raise RuntimeError('Refusing to pin experts without effective memory.swap.max=0')
     socket = runtime_dir(cfg) / 'engine.sock'
     socket.parent.mkdir(parents=True, exist_ok=True)
     socket.unlink(missing_ok=True)
@@ -696,6 +728,8 @@ def serve(cfg):
         evict_page_cache(cfg['k3_bank'])
     if cfg['experts'] == 'k2':
         evict_page_cache(cfg['k2_bank'])
+    if cfg['experts'] in ('mixed', 'sero'):
+        evict_page_cache(str(bank_dir(cfg)))
     argv = command(cfg, socket)
     print(shlex.join(argv), flush=True)
     engine = subprocess.Popen(argv, env=environment(cfg))
@@ -768,10 +802,14 @@ def main():
         preflight(cfg)
     elif args.action == 'start':
         preflight(cfg)
-        # The pinned tier plus about 2 GiB of process memory; page cache fills the rest up to the limit.
-        limit = host_gib(cfg) + 12
+        if pageable_host(cfg):
+            mem_props = ['--property=MemoryMax=infinity', '--property=MemorySwapMax=infinity']
+        else:
+            # The pinned tier plus about 2 GiB of process memory; page cache fills the rest up to the limit.
+            limit = host_gib(cfg) + 12
+            mem_props = [f'--property=MemoryMax={limit}G', '--property=MemorySwapMax=0']
         subprocess.run(['systemd-run', '--user', '--collect', '--unit', cfg['unit'],
-                        f'--property=MemoryMax={limit}G', '--property=MemorySwapMax=0',
+                        *mem_props,
                         '--property=KillMode=control-group', '--property=TimeoutStopSec=60',
                         f'--setenv=CUDA_HOME={cuda_home()}',
                         '--', sys.executable, str(Path(__file__).resolve()), 'serve'], check=True)

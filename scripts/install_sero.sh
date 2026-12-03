@@ -239,7 +239,8 @@ if (( BUILD_MTP_K2 )); then
     echo "MTP K2 bank already present at $MTP_DIR."
   else
     EXL_VENV="$ROOT/.venv-exl3"
-    if [[ ! -x "$EXL_VENV/bin/python" ]]; then
+    if [[ ! -x "$EXL_VENV/bin/python" ]] || ! "$EXL_VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+      rm -rf "$EXL_VENV"
       if command -v uv >/dev/null 2>&1; then
         uv venv --seed --python 3.12 "$EXL_VENV"
       else

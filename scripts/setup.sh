@@ -7,11 +7,23 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 make_venv() {
   local dir="$1"
-  [[ -x "$dir/bin/python" ]] && return
+  if [[ -x "$dir/bin/python" ]]; then
+    "$dir/bin/python" -m pip --version >/dev/null 2>&1 && return
+    if command -v uv >/dev/null 2>&1; then
+      uv pip install --python "$dir/bin/python" --quiet pip && return
+    elif "$dir/bin/python" -m ensurepip --upgrade >/dev/null 2>&1; then
+      return
+    fi
+    rm -rf "$dir"
+  fi
   if command -v uv > /dev/null; then
     uv venv --seed --python 3.12 "$dir"
   elif command -v python3.12 > /dev/null; then
-    python3.12 -m venv "$dir"
+    if ! python3.12 -m venv "$dir"; then
+      rm -rf "$dir"
+      echo "setup.sh: python3.12 -m venv failed (usually missing ensurepip). Install python3.12-venv (sudo apt install -y python3.12-venv) or uv (curl -LsSf https://astral.sh/uv/install.sh | sh)." >&2
+      exit 2
+    fi
   else
     echo "setup.sh: install uv (https://docs.astral.sh/uv/) or Python 3.12" >&2; exit 2
   fi

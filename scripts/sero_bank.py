@@ -338,9 +338,12 @@ def verify(out):
 
     def check(layer):
         path, r = out / f'bank-{layer:02d}.bin', receipts.get(str(layer))
-        if not path.exists() or not r or not current(out, receipts, layer):
+        if not path.exists() or not r or len(r.get('sha256', '')) != 64 or not r.get('widths'):
             return layer, None
-        before = os.stat(path).st_mtime_ns
+        st = os.stat(path)
+        if st.st_size != offsets([int(c) for c in r['widths']])[1]:
+            return layer, None
+        before = st.st_mtime_ns
         digest = kb.file_sha256(path)
         return layer, digest if os.stat(path).st_mtime_ns == before else None
     with ThreadPoolExecutor(8) as pool:

@@ -220,7 +220,8 @@ def verify(out):
     if bad:
         raise SystemExit(f'layers {bad} missing or differ from their receipts: run quantize again')
     save_receipts(out, r)
-    print(f'verified 3 layers in {out.resolve()}', flush=True)
+    manifest(out, r['40']['bits'])
+    print(f'verified 3 layers and rewrote records-mtp.tsv in {out.resolve()}', flush=True)
 
 
 def main():

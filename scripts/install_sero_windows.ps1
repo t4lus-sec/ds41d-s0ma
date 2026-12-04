@@ -109,12 +109,13 @@ if ($ramGiB -lt 112) {
 }
 
 function Resolve-SeroDir([string]$P) {
-  $full = (Resolve-Path $P).Path
-  if (Test-Path (Join-Path $full "exl3_moe_plan.json")) { return $full }
+  $P = $P.Trim().Trim('"').TrimEnd('\', '/')
+  $full = (Resolve-Path -LiteralPath $P).ProviderPath
+  if (Test-Path -LiteralPath (Join-Path $full "exl3_moe_plan.json")) { return $full }
   $snaps = Join-Path $full "snapshots"
-  if (Test-Path $snaps) {
-    foreach ($d in Get-ChildItem -Path $snaps -Directory) {
-      if (Test-Path (Join-Path $d.FullName "exl3_moe_plan.json")) {
+  if (Test-Path -LiteralPath $snaps) {
+    foreach ($d in Get-ChildItem -LiteralPath $snaps -Directory) {
+      if (Test-Path -LiteralPath (Join-Path $d.FullName "exl3_moe_plan.json")) {
         return $d.FullName
       }
     }
@@ -183,6 +184,7 @@ Invoke-Checked $AssetPy @("-m", "pip", "install", "--disable-pip-version-check",
 Invoke-Checked $AssetPy @("-c", "import torch; print('asset environment OK: torch', torch.__version__, 'cuda:', torch.cuda.is_available())")
 
 Write-Step "3/7 Configure config.local.json"
+$vramArg = if ($VramReserve) { $VramReserve } else { "-" }
 @'
 import json, sys
 from pathlib import Path
@@ -193,13 +195,13 @@ cfg['weights'] = weights
 cfg['experts'] = 'sero'
 cfg['sero_bank'] = bank
 cfg['max_context'] = max_ctx
-if vram_res:
+if vram_res and vram_res != '-':
     cfg['vram_reserve_gib'] = vram_res
 if host_gib > 0:
     cfg['host_gib'] = host_gib
 cfg_path.write_text(json.dumps(cfg, indent=2) + '\n', encoding='utf-8', newline='\n')
 print(f'Wrote {cfg_path}:\n' + cfg_path.read_text(encoding='utf-8').strip())
-'@ | & $VenvPy - (Join-Path $Root "config.local.json") $Weights $Bank "$MaxContext" $VramReserve "$HostGib"
+'@ | & $VenvPy - (Join-Path $Root "config.local.json") $Weights $Bank "$MaxContext" $vramArg "$HostGib"
 if ($LASTEXITCODE -ne 0) { throw "Failed writing config.local.json" }
 
 if ($StandaloneSero) {

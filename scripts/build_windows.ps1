@@ -167,14 +167,19 @@ if (-not (Test-Path (Join-Path $TileLangDir "src\tl_templates"))) {
   Remove-Item -Recurse -Force $tmpDir
 }
 
-function Invoke-CmakeBuild([string]$Src, [string]$Bin, [string[]]$ExtraArgs, [bool]$DoInstall) {
+function Invoke-CmakeBuild([string]$Src, [string]$Bin, [string[]]$ExtraArgs, [bool]$DoInstall, [bool]$UsesCuda = $true) {
   $cfgArgs = @("-S", $Src, "-B", $Bin, "-G", $Generator)
   if (-not $UseNinja) {
     $cfgArgs += @("-A", "x64")
+    if ($UsesCuda) {
+      $cfgArgs += @("-T", "cuda=$CudaHome")
+    }
   } else {
     $cfgArgs += "-DCMAKE_BUILD_TYPE=Release"
+    if ($UsesCuda) {
+      $cfgArgs += "-DCMAKE_CUDA_COMPILER=$($Nvcc -replace '\\','/')"
+    }
   }
-  $cfgArgs += "-DCMAKE_CUDA_COMPILER=$($Nvcc -replace '\\','/')"
   $cfgArgs += $ExtraArgs
   Invoke-Checked cmake $cfgArgs
   $buildArgs = @("--build", $Bin, "--config", "Release", "--parallel", "$Jobs")
@@ -193,7 +198,8 @@ foreach ($c in @("moe", "dense", "spark-policy", "fuse-head", "exl3", "attn")) {
   if ($c -eq "attn") {
     $extra += "-DDS41_TILELANG_DIR=$TileLangSlash"
   }
-  Invoke-CmakeBuild (Join-Path $Root "components\$c") (Join-Path $Build $c) $extra $true
+  $usesCuda = ($c -ne "spark-policy")
+  Invoke-CmakeBuild (Join-Path $Root "components\$c") (Join-Path $Build $c) $extra $true $usesCuda
 }
 
 # 3. Engine assets bound to the built ds41_engram.dll.

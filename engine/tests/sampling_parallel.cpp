@@ -2,7 +2,9 @@
 // against libds41_spark's sequential reference.
 #include "ds41/engine.hpp"
 #include "ds41/spark.h"
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>

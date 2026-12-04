@@ -8,6 +8,7 @@
 #endif
 #endif
 #include "ds41/attention.h"
+#include <algorithm>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cub/block/block_scan.cuh>
@@ -56,7 +57,7 @@ __global__ void emit(const bf*s,const int*visible,int*out,int n,int k,Work w){DS
 extern "C" int ds41_attn_topk(const void*s,const int*vis,int*out,int rows,int n,int k,void*scratch,void*st){
  if(!s||!vis||!out||!scratch||rows<1||n<1||k<1||k>n||k>2048)return cudaErrorInvalidValue;cudaStream_t stream=(cudaStream_t)st;Work w=work(scratch,rows,n);
  cudaError_t e=cudaMemsetAsync(w.hi,0,size_t(rows)*512*4,stream);if(e)return e;
- dim3 grid(min((n+255)/256,128),rows);hist<false><<<grid,256,0,stream>>>((const bf*)s,n,w);threshold<false><<<rows,32,0,stream>>>(w,k);
+ dim3 grid(std::min((n+255)/256,128),rows);hist<false><<<grid,256,0,stream>>>((const bf*)s,n,w);threshold<false><<<rows,32,0,stream>>>(w,k);
  hist<true><<<grid,256,0,stream>>>((const bf*)s,n,w);threshold<true><<<rows,32,0,stream>>>(w,k);
  dim3 tiles((n+255)/256,rows);tilecount<<<tiles,256,0,stream>>>((const bf*)s,n,w);offsets<<<rows,256,0,stream>>>(w,n,k);emit<<<tiles,256,0,stream>>>((const bf*)s,vis,out,n,k,w);return cudaGetLastError();
 }

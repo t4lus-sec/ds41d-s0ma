@@ -1,4 +1,5 @@
 #include "ds41/engine.hpp"
+#include <algorithm>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <iostream>

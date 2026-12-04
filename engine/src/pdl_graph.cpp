@@ -9,7 +9,24 @@
 // cuBLASLt) and every edge touching a memcpy, memset or event node stay as captured.
 #include <cuda.h>
 #include <cuda_runtime.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <dbghelp.h>
+#undef near
+#undef far
+#undef small
+#undef interface
+#undef ERROR
+#undef DELETE
+#else
 #include <cxxabi.h>
+#endif
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -26,15 +43,50 @@ const std::unordered_set<std::string> &ours() {
   return names;
 }
 
-// "void ds41::exl3_detail::decode_var<5120>(ds41::DeviceExpert const*, ...)" -> {"ds41", "exl3_detail"}, "decode_var"
-bool waits_by_name(const char *mangled) {
+std::string demangle_name(const char *mangled) {
+  if (!mangled) return {};
+#ifdef _WIN32
+  if (mangled[0] == '?') {
+    char buf[4096];
+    if (UnDecorateSymbolName(mangled, buf, DWORD(sizeof(buf)), UNDNAME_COMPLETE))
+      return std::string(buf);
+  }
+  if (mangled[0] == '_' && mangled[1] == 'Z' && mangled[2] == 'N') {
+    std::string out;
+    const char *p = mangled + 3;
+    while (*p == 'K' || *p == 'V' || *p == 'R') ++p;
+    while (*p && *p != 'E') {
+      if (*p == 'I') break;
+      if (*p < '0' || *p > '9') break;
+      size_t len = 0;
+      while (*p >= '0' && *p <= '9') { len = len * 10 + size_t(*p - '0'); ++p; }
+      if (!len) break;
+      std::string part;
+      for (size_t i = 0; i < len && *p; ++i, ++p) part.push_back(*p);
+      if (part.size() != len) break;
+      if (part.rfind("_GLOBAL__N_", 0) == 0) part = "@anon";
+      if (!out.empty()) out += "::";
+      out += part;
+    }
+    if (!out.empty()) return out;
+  }
+  return std::string(mangled);
+#else
   std::string s = mangled;
   int status = 0;
   if (char *d = abi::__cxa_demangle(mangled, nullptr, nullptr, &status)) {
     if (status == 0) s = d;
     std::free(d);
   }
+  return s;
+#endif
+}
+
+// "void ds41::exl3_detail::decode_var<5120>(ds41::DeviceExpert const*, ...)" -> {"ds41", "exl3_detail"}, "decode_var"
+bool waits_by_name(const char *mangled) {
+  std::string s = demangle_name(mangled);
   for (size_t at; (at = s.find("(anonymous namespace)")) != std::string::npos;) s.replace(at, 21, "@anon");
+  for (size_t at; (at = s.find("`anonymous namespace'")) != std::string::npos;) s.replace(at, 21, "@anon");
   if (!s.empty() && s.back() == ')') {   // drop the parameter list
     int depth = 0;
     for (size_t i = s.size(); i-- > 0;) {
@@ -128,14 +180,14 @@ extern "C" int ds41_pdl_rewrite(cudaGraph_t graph, int mode, size_t *edges, cons
   {
     static thread_local std::string note;
     note.clear();
-    std::vector<std::string> near;
+    std::vector<std::string> near_ops;
     auto type_of = [](cudaGraphNode_t node) { cudaGraphNodeType t{}; cudaGraphNodeGetType(node, &t); return t; };
     for (size_t i = 0; i < n; ++i) {
       const auto a = type_of(from[i]), b = type_of(to[i]);
-      if (a == cudaGraphNodeTypeMemAlloc && b == cudaGraphNodeTypeKernel) near.push_back(std::string("alloc->") + ds41_pdl_node_name(to[i]));
-      if (b == cudaGraphNodeTypeMemFree && a == cudaGraphNodeTypeKernel) near.push_back(std::string(ds41_pdl_node_name(from[i])) + "->free");
+      if (a == cudaGraphNodeTypeMemAlloc && b == cudaGraphNodeTypeKernel) near_ops.push_back(std::string("alloc->") + ds41_pdl_node_name(to[i]));
+      if (b == cudaGraphNodeTypeMemFree && a == cudaGraphNodeTypeKernel) near_ops.push_back(std::string(ds41_pdl_node_name(from[i])) + "->free");
     }
-    bool alloc = !near.empty();
+    bool alloc = !near_ops.empty();
     if (!alloc) {
       size_t count = 0;
       if (cudaGraphGetNodes(graph, nullptr, &count) == cudaSuccess) {
@@ -148,7 +200,7 @@ extern "C" int ds41_pdl_rewrite(cudaGraph_t graph, int mode, size_t *edges, cons
       }
     }
     if (alloc) {
-      for (size_t i = 0; i < near.size() && i < 6; ++i) note += (i ? "; " : "") + near[i];
+      for (size_t i = 0; i < near_ops.size() && i < 6; ++i) note += (i ? "; " : "") + near_ops[i];
       *step = note.empty() ? "memory allocation nodes" : note.c_str();
       return DS41_PDL_SKIPPED;
     }

@@ -9,6 +9,12 @@
 #endif
 #include <windows.h>
 #include <intrin.h>
+#undef near
+#undef far
+#undef small
+#undef interface
+#undef ERROR
+#undef DELETE
 #endif
 #include <algorithm>
 #include <array>

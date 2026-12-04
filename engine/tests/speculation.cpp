@@ -1,4 +1,5 @@
 #include "ds41/engine.hpp"
+#include <algorithm>
 #include <cassert>
 #include <iostream>
 #include <limits>

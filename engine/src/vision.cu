@@ -14,6 +14,7 @@
 // softmax per head (and per query block for large images) instead of a fused kernel, so it sums in a
 // different order than PyTorch's SDPA.
 #include "ds41/vision.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>

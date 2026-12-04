@@ -15,6 +15,12 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#undef near
+#undef far
+#undef small
+#undef interface
+#undef ERROR
+#undef DELETE
 #else
 #include <fcntl.h>
 #include <openssl/evp.h>

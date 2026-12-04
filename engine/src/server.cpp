@@ -7,6 +7,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <csignal>
+#include <cstdio>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -33,6 +34,12 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#undef near
+#undef far
+#undef small
+#undef interface
+#undef ERROR
+#undef DELETE
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>

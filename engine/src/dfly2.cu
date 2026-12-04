@@ -13,6 +13,7 @@ extern "C" int ds41_dense_head_compact(const float *x_f32, const void *w_bf16, f
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>

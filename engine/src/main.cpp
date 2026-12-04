@@ -1,5 +1,6 @@
 #include "ds41/engine.hpp"
 #include "ds41/native_store.hpp"
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 using namespace ds41e;

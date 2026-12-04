@@ -1,5 +1,6 @@
 #include "ds41/engine.hpp"
 #include "ds41/hotpath/gate.hpp"
+#include <algorithm>
 #include <cuda_runtime_api.h>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -9,6 +10,12 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#undef near
+#undef far
+#undef small
+#undef interface
+#undef ERROR
+#undef DELETE
 #else
 #include <dlfcn.h>
 #endif

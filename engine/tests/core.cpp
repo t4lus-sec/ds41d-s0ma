@@ -2,6 +2,7 @@
 #include "ds41/native_store.hpp"
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>

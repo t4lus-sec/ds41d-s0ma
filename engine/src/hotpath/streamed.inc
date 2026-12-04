@@ -130,10 +130,10 @@ void bmoe_streamed(const std::string &p,int m,const hotpath::RoutePlan &plan,
     }
     if(lookahead_far_layer>=0) {
       // s0ma change 11: layer far's predicted experts, NVMe-only ones read ahead into pinned slots
-      const auto *far=static_cast<const float *>(lookahead_far_host->data());
+      const auto *far_scores=static_cast<const float *>(lookahead_far_host->data());
       std::vector<ds41::ExpertId> ids; std::set<int> seen;
       for(int r=0;r<lookahead_m;++r)
-        for(int e:rank(far+r*384,lookahead_k)) if(seen.insert(e).second) ids.push_back(ds41::ExpertId(lookahead_far_layer*384+e));
+        for(int e:rank(far_scores+r*384,lookahead_k)) if(seen.insert(e).second) ids.push_back(ds41::ExpertId(lookahead_far_layer*384+e));
       lookahead_far_layer=-1;
       if(!lookahead_dryrun) experts->read_ahead(std::move(ids));
     }

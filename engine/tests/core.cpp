@@ -5,7 +5,12 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#ifdef _WIN32
+#include <process.h>
+#define getpid _getpid
+#else
 #include <unistd.h>
+#endif
 using namespace ds41e;
 template <class F> void fails(F f) {
   bool failed = false;

@@ -127,8 +127,8 @@ def manifest(out):
             eid = layer * 384 + e
             lines.append('R %d %d %d %d %d %d %d %d %d %d %d %d %d %d' % (
                 eid, REC, *v['gate'], *v['gate_scale'], *v['up'], *v['up_scale'], *v['down'], *v['down_scale']))
-            lines.append('E %d "%s" %d %d 0 %d %d' % (eid, path, e * REC, REC, REC, 384 * REC))
-    (out / 'records-k2.tsv').write_text('\n'.join(lines) + '\n')
+            lines.append('E %d %s %d %d 0 %d %d' % (eid, json.dumps(str(path)), e * REC, REC, REC, 384 * REC))
+    (out / 'records-k2.tsv').write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
 
 
 def fetch(out, layers, sources, threads):
@@ -141,12 +141,13 @@ def fetch(out, layers, sources, threads):
             continue
         repo = repos.get(src) or repos.setdefault(src, kb.Repo(repo_name, rev))
         path, tmp = out / f'bank-{layer:02d}.bin', out / f'bank-{layer:02d}.partial'
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | kb.O_BINARY, 0o644)
+        wlock = threading.Lock()
         try:
             os.ftruncate(fd, 384 * REC)
 
             def one(e):
-                os.pwrite(fd, expert_record(repo, layer, e), e * REC)
+                kb.pwrite_all(fd, expert_record(repo, layer, e), e * REC, wlock)
             with ThreadPoolExecutor(threads) as pool:
                 list(pool.map(one, range(384)))
             os.fsync(fd)

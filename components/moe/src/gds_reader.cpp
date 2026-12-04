@@ -1,4 +1,20 @@
 #include "ds41/gds_reader.hpp"
+#ifdef _WIN32
+#include <stdexcept>
+namespace ds41 {
+struct GdsReader::Api {};
+GdsReader::GdsReader(void*, size_t, size_t, unsigned) {
+    throw std::runtime_error("GPUDirect Storage (DS41_MOE_GDS) is not available on Windows");
+}
+GdsReader::~GdsReader() = default;
+void* GdsReader::handle(const std::string&) { return nullptr; }
+void GdsReader::worker() {}
+void GdsReader::read(const std::vector<const Record*>&, const std::vector<size_t>&,
+                     const std::function<void(size_t)>&) {
+    throw std::runtime_error("GPUDirect Storage (DS41_MOE_GDS) is not available on Windows");
+}
+} // namespace ds41
+#else
 #include <cufile.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -127,3 +143,4 @@ void GdsReader::read(const std::vector<const Record*>& records, const std::vecto
     if (!failure.empty()) throw std::runtime_error(failure);
 }
 } // namespace ds41
+#endif

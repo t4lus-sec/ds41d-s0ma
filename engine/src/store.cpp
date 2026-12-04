@@ -3,14 +3,93 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
-#include <fcntl.h>
 #include <fstream>
 #include <limits>
-#include <openssl/evp.h>
 #include <stdexcept>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#else
+#include <fcntl.h>
+#include <openssl/evp.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 namespace ds41e {
+#ifdef _WIN32
+namespace {
+std::wstring utf8_to_wide(const std::string &s) {
+  if (s.empty()) return {};
+  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+  if (n <= 0) return std::wstring(s.begin(), s.end());
+  std::wstring out(size_t(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), out.data(), n);
+  return out;
+}
+struct WinSha256 {
+  BCRYPT_ALG_HANDLE alg = nullptr;
+  BCRYPT_HASH_HANDLE hash = nullptr;
+  std::vector<uint8_t> obj;
+  WinSha256() {
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
+      throw std::runtime_error("SHA256 initialization failed");
+    DWORD obj_len = 0, cb = 0;
+    if (BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&obj_len), sizeof(obj_len), &cb, 0) < 0) {
+      BCryptCloseAlgorithmProvider(alg, 0);
+      throw std::runtime_error("SHA256 object length failed");
+    }
+    obj.resize(obj_len);
+    if (BCryptCreateHash(alg, &hash, obj.data(), obj_len, nullptr, 0, 0) < 0) {
+      BCryptCloseAlgorithmProvider(alg, 0);
+      throw std::runtime_error("SHA256 create hash failed");
+    }
+  }
+  ~WinSha256() {
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+  }
+  void update(const void *data, size_t n) {
+    const auto *p = static_cast<const uint8_t *>(data);
+    while (n > 0) {
+      const ULONG chunk = ULONG(std::min<size_t>(n, 64u << 20));
+      if (BCryptHashData(hash, const_cast<PUCHAR>(p), chunk, 0) < 0)
+        throw std::runtime_error("SHA256 update failed");
+      p += chunk;
+      n -= chunk;
+    }
+  }
+  std::string finish() {
+    uint8_t digest[32]{};
+    if (BCryptFinishHash(hash, digest, sizeof(digest), 0) < 0)
+      throw std::runtime_error("SHA256 finalization failed");
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (int i = 0; i < 32; ++i) {
+      out += hex[digest[i] >> 4];
+      out += hex[digest[i] & 15];
+    }
+    return out;
+  }
+};
+bool win_stat_path(const std::string &path, uint64_t &size, int64_t &mtime_ns) {
+  WIN32_FILE_ATTRIBUTE_DATA fa{};
+  if (!GetFileAttributesExW(utf8_to_wide(path).c_str(), GetFileExInfoStandard, &fa))
+    return false;
+  size = (uint64_t(fa.nFileSizeHigh) << 32) | uint64_t(fa.nFileSizeLow);
+  uint64_t ft = (uint64_t(fa.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(fa.ftLastWriteTime.dwLowDateTime);
+  constexpr uint64_t kWinEpochDiff = 116444736000000000ULL;
+  mtime_ns = ft >= kWinEpochDiff ? int64_t((ft - kWinEpochDiff) * 100ULL) : 0;
+  return true;
+}
+} // namespace
+#endif
 Json read_json(const std::string &p) {
   std::ifstream f(p);
   if (!f)
@@ -20,6 +99,11 @@ Json read_json(const std::string &p) {
   return j;
 }
 std::string sha256_bytes(const void *data, size_t bytes) {
+#ifdef _WIN32
+  WinSha256 h;
+  if (bytes) h.update(data, bytes);
+  return h.finish();
+#else
   unsigned char digest[EVP_MAX_MD_SIZE];
   unsigned int count = 0;
   if (EVP_Digest(data, bytes, digest, &count, EVP_sha256(), nullptr) != 1 ||
@@ -32,11 +116,21 @@ std::string sha256_bytes(const void *data, size_t bytes) {
     out += hex[digest[i] & 15];
   }
   return out;
+#endif
 }
 std::string sha256_file(const std::string &path) {
   std::ifstream file(path, std::ios::binary);
   if (!file)
     throw std::runtime_error("cannot authenticate " + path);
+#ifdef _WIN32
+  WinSha256 h;
+  char chunk[65536];
+  while (file.read(chunk, sizeof(chunk)) || file.gcount())
+    h.update(chunk, size_t(file.gcount()));
+  if (!file.eof())
+    throw std::runtime_error("authentication read failed: " + path);
+  return h.finish();
+#else
   std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(),
                                                               EVP_MD_CTX_free);
   if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1)
@@ -58,6 +152,7 @@ std::string sha256_file(const std::string &path) {
     out += hex[digest[i] & 15];
   }
   return out;
+#endif
 }
 Json authenticate_files(const std::string &receipt,
                         const std::string &receipt_sha,
@@ -100,6 +195,39 @@ static uint64_t checked_mul(uint64_t a, uint64_t b) {
     throw std::runtime_error("tensor shape overflow");
   return a * b;
 }
+#ifdef _WIN32
+struct Fd {
+  HANDLE fd;
+  explicit Fd(const std::string &p)
+      : fd(CreateFileW(utf8_to_wide(p).c_str(), GENERIC_READ,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)) {
+    if (fd == INVALID_HANDLE_VALUE)
+      throw std::runtime_error("open failed: " + p);
+  }
+  ~Fd() { if (fd != INVALID_HANDLE_VALUE) CloseHandle(fd); }
+  uint64_t size() const {
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(fd, &sz))
+      throw std::runtime_error("GetFileSizeEx failed");
+    return uint64_t(sz.QuadPart);
+  }
+};
+static void pread_all(HANDLE fd, void *out, size_t n, uint64_t offset) {
+  LARGE_INTEGER li{};
+  li.QuadPart = LONGLONG(offset);
+  if (!SetFilePointerEx(fd, li, nullptr, FILE_BEGIN))
+    throw std::runtime_error("seek failed: Win32 error " + std::to_string(GetLastError()));
+  size_t done = 0;
+  while (done < n) {
+    DWORD chunk = DWORD(std::min(n - done, size_t(16 << 20)));
+    DWORD got = 0;
+    if (!ReadFile(fd, static_cast<char *>(out) + done, chunk, &got, nullptr) || got == 0)
+      throw std::runtime_error("short tensor read: Win32 error " + std::to_string(GetLastError()));
+    done += got;
+  }
+}
+#else
 static void pread_all(int fd, void *out, size_t n, uint64_t offset) {
   size_t done = 0;
   while (done < n) {
@@ -121,7 +249,14 @@ struct Fd {
       throw std::runtime_error("open failed: " + p);
   }
   ~Fd() { close(fd); }
+  uint64_t size() const {
+    struct stat st{};
+    if (fstat(fd, &st))
+      throw std::runtime_error("fstat failed");
+    return uint64_t(st.st_size);
+  }
 };
+#endif
 std::string Store::normalize(std::string n) {
   if (n.compare(0, 6, "model.") == 0)
     n.erase(0, 6);
@@ -210,14 +345,12 @@ Store::Store(const std::string &root, bool complete)
           throw std::runtime_error("overlapping or gapped tensor data");
         cursor = span.second;
       }
-      struct stat st{};
-      if (fstat(fd.fd, &st))
-        throw std::runtime_error("fstat failed");
+      const uint64_t actual_size = fd.size();
       uint64_t expected = checked_add(data_start, end);
-      if (complete && uint64_t(st.st_size) != expected)
+      if (complete && actual_size != expected)
         throw std::runtime_error("incomplete/changed shard: " + shard +
                                  " expected " + std::to_string(expected) +
-                                 " got " + std::to_string(st.st_size));
+                                 " got " + std::to_string(actual_size));
       headers[shard] = std::move(header);
       starts[shard] = data_start;
       file_sizes_[path] = expected;
@@ -241,8 +374,14 @@ const Tensor &Store::tensor(const std::string &n) const {
 }
 void Store::verify_receipt(const std::string &path) const {
   auto r = read_json(path);
-  if (!r.value("complete", false) ||
-      r.at("root").get<std::string>() != root_.string())
+  bool root_ok = r.at("root").get<std::string>() == root_.string();
+#ifdef _WIN32
+  if (!root_ok) {
+    std::error_code ec;
+    root_ok = std::filesystem::equivalent(std::filesystem::u8path(r.at("root").get<std::string>()), root_, ec) && !ec;
+  }
+#endif
+  if (!r.value("complete", false) || !root_ok)
     throw std::runtime_error("complete matching integrity receipt required");
   std::map<std::string, Json> files;
   for (auto f : r.at("files"))
@@ -253,12 +392,19 @@ void Store::verify_receipt(const std::string &path) const {
     auto it = files.find(base);
     if (it == files.end())
       throw std::runtime_error("unverified shard: " + base);
+    uint64_t fsize = 0;
+    int64_t mtime = 0;
+#ifdef _WIN32
+    if (!win_stat_path(file.first, fsize, mtime))
+      throw std::runtime_error("missing shard: " + base);
+#else
     struct stat st{};
     if (stat(file.first.c_str(), &st))
       throw std::runtime_error("missing shard: " + base);
-    int64_t mtime =
-        int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
-    if (uint64_t(st.st_size) != file.second ||
+    fsize = uint64_t(st.st_size);
+    mtime = int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
+#endif
+    if (fsize != file.second ||
         it->second.at("size").get<uint64_t>() != file.second ||
         it->second.at("mtime_ns").get<int64_t>() != mtime)
       throw std::runtime_error("stale weight verification: " + base);
@@ -266,13 +412,14 @@ void Store::verify_receipt(const std::string &path) const {
 }
 std::vector<uint8_t> Store::read(const Tensor &t) const {
   Fd fd(t.path);
-  struct stat st{};
-  if (fstat(fd.fd, &st) || uint64_t(st.st_size) != t.file_bytes)
+  if (fd.size() != t.file_bytes)
     throw std::runtime_error("shard changed before read");
   std::vector<uint8_t> out(t.bytes);
   pread_all(fd.fd, out.data(), out.size(), t.offset);
+#ifndef _WIN32
   // s0ma change 54: the bytes are in `out` now; their page cache would only push on the RAM tier pinned next
   posix_fadvise(fd.fd, off_t(t.offset), off_t(t.bytes), POSIX_FADV_DONTNEED);
+#endif
   return out;
 }
 Json Store::inventory() const {

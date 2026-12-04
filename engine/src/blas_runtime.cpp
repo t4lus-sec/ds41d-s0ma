@@ -1,11 +1,13 @@
 #include "ds41/blas_runtime.hpp"
 #include "ds41/native_store.hpp"
+#if defined(DS41_BLAS_PIN_ACTIVE) && !defined(_WIN32)
 #include <dlfcn.h>
+#endif
 #include <filesystem>
 #include <stdexcept>
 namespace ds41e {
 nlohmann::json native_blas_runtime() {
-#ifdef DS41_BLAS_PIN_ACTIVE
+#if defined(DS41_BLAS_PIN_ACTIVE) && !defined(_WIN32)
   static const nlohmann::json identity = [] {
     nlohmann::json result = {{"enforced", true}};
     struct Entry { const char *name, *symbol, *sha; };

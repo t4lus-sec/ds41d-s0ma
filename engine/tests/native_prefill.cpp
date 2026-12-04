@@ -3,7 +3,12 @@
 #include <cstring>
 #include <fstream>
 #include <filesystem>
+#ifdef _WIN32
+#include <process.h>
+#define getpid _getpid
+#else
 #include <unistd.h>
+#endif
 #include <iostream>
 using namespace ds41e;
 static void equal(const std::vector<float>& a,const std::vector<float>& b,const char* context) {

@@ -204,7 +204,7 @@ def export_tsv(manifest, root, out, selected=None, bank_path=None):
         lines.append("R " + " ".join(map(str,[id_,size]+[n for k in FIELDS for n in views[k]])))
         for path, offset, n, dst, required, expected in extents:
             lines.append(f"E {id_} {json.dumps(str(path))} {offset} {n} {dst} {required} {expected}")
-    out.write_text("\n".join(lines)+"\n")
+    out.write_text("\n".join(lines)+"\n", encoding="utf-8", newline="\n")
 
 
 def main():

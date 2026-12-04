@@ -62,7 +62,7 @@ class LocalRepo:
         if not idx_path.is_file():
             raise SystemExit(f'--source {root}: missing model.safetensors.index.json')
         self.index = json.loads(idx_path.read_text())['weight_map']
-        self.headers, self.fds, self.lock = {}, {}, threading.Lock()
+        self.headers, self.fds, self.fd_locks, self.lock = {}, {}, {}, threading.Lock()
 
     def _read(self, name):
         return (self.root / name).read_bytes()
@@ -74,21 +74,33 @@ class LocalRepo:
                 p = self.root / shard
                 if not p.is_file():
                     raise FileNotFoundError(f'Missing local shard: {p}')
-                fd = os.open(p, os.O_RDONLY)
+                fd = os.open(p, os.O_RDONLY | kb.O_BINARY)
                 self.fds[shard] = fd
-            return fd
+                self.fd_locks[shard] = threading.Lock()
+            return fd, self.fd_locks[shard]
 
     def read_range(self, shard, first, last):
-        fd = self._fd(shard)
+        fd, flock = self._fd(shard)
         need = last - first + 1
         chunks, pos = [], first
-        while need > 0:
-            chunk = os.pread(fd, need, pos)
-            if not chunk:
-                raise OSError(f'unexpected EOF on {shard} at byte {pos} (wanted {last - first + 1} bytes)')
-            chunks.append(chunk)
-            pos += len(chunk)
-            need -= len(chunk)
+        if hasattr(os, 'pread'):
+            while need > 0:
+                chunk = os.pread(fd, need, pos)
+                if not chunk:
+                    raise OSError(f'unexpected EOF on {shard} at byte {pos} (wanted {last - first + 1} bytes)')
+                chunks.append(chunk)
+                pos += len(chunk)
+                need -= len(chunk)
+        else:
+            with flock:
+                os.lseek(fd, pos, os.SEEK_SET)
+                while need > 0:
+                    chunk = os.read(fd, need)
+                    if not chunk:
+                        raise OSError(f'unexpected EOF on {shard} at byte {pos} (wanted {last - first + 1} bytes)')
+                    chunks.append(chunk)
+                    pos += len(chunk)
+                    need -= len(chunk)
         return chunks[0] if len(chunks) == 1 else b''.join(chunks)
 
     def __del__(self):
@@ -233,8 +245,8 @@ def manifest(out, receipts):
             eid = layer * 384 + e
             lines.append('R %d %d %d %d %d %d %d %d %d %d %d %d %d %d' % (
                 eid, rec, *v['gate'], *v['gate_scale'], *v['up'], *v['up_scale'], *v['down'], *v['down_scale']))
-            lines.append('E %d "%s" %d %d 0 %d %d' % (eid, path, off, rec, rec, total))
-    (out / 'records-mixed.tsv').write_text('\n'.join(lines) + '\n')
+            lines.append('E %d %s %d %d 0 %d %d' % (eid, json.dumps(str(path)), off, rec, rec, total))
+    (out / 'records-mixed.tsv').write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
 
 
 def placement(out, receipts, root=Path(__file__).resolve().parents[1]):
@@ -293,12 +305,13 @@ def fetch(out, layers, source, threads):
             continue
         offs, total = offsets(widths[layer])
         path, tmp = out / f'bank-{layer:02d}.bin', out / f'bank-{layer:02d}.partial'
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | kb.O_BINARY, 0o644)
+        wlock = threading.Lock()
         try:
             os.ftruncate(fd, total)
 
             def one(e):
-                os.pwrite(fd, expert_record(repo, layer, e, widths[layer][e]), offs[e])
+                kb.pwrite_all(fd, expert_record(repo, layer, e, widths[layer][e]), offs[e], wlock)
             with ThreadPoolExecutor(threads) as pool:
                 list(pool.map(one, range(384)))
             os.fsync(fd)
@@ -412,7 +425,8 @@ def dense(out, source, threads):
                         'trellis_bytes': tb, 'bytes': size})
         off += (size + DENSE_ALIGN - 1) // DENSE_ALIGN * DENSE_ALIGN
     path, tmp = out / 'dense.bin', out / 'dense.partial'
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | kb.O_BINARY, 0o644)
+    wlock = threading.Lock()
     t0, done = time.time(), [0]
     try:
         os.ftruncate(fd, off)
@@ -427,7 +441,7 @@ def dense(out, source, threads):
                 base = repo.header(shard)['__base__']
                 for c in range(a, z, 64 << 20):   # 64 MiB range reads
                     e = min(z, c + (64 << 20))
-                    os.pwrite(fd, read_range(repo, shard, base + c, base + e - 1), dest[x] + c - a)
+                    kb.pwrite_all(fd, read_range(repo, shard, base + c, base + e - 1), dest[x] + c - a, wlock)
             done[0] += t['bytes']
         with ThreadPoolExecutor(threads) as pool:
             list(pool.map(one, zip(inv, tensors)))

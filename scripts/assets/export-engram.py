@@ -39,6 +39,6 @@ meta["provenance"]={
 }
 a.output.parent.mkdir(parents=True,exist_ok=True)
 tmp=a.output.with_suffix(".partial")
-tmp.write_text(json.dumps(meta,separators=(",",":"))+"\n")
+tmp.write_text(json.dumps(meta,separators=(",",":"))+"\n",encoding="utf-8",newline="\n")
 tmp.replace(a.output)
 print(json.dumps(dict(path=str(a.output),sha256=hashlib.sha256(a.output.read_bytes()).hexdigest(),vocab=size)))

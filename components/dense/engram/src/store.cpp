@@ -9,15 +9,20 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
-#include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <numeric>
-#include <sys/stat.h>
 #include <thread>
 #include <unordered_map>
+#ifdef _WIN32
+#include <malloc.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
 using Json=nlohmann::json;
 using Clock=std::chrono::steady_clock;
 static double elapsed(Clock::time_point t){return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
@@ -28,12 +33,28 @@ static Json load_json(const std::string&p){std::ifstream f(p);if(!f)throw std::r
 struct Memory {
  void*p=nullptr;size_t bytes=0;bool pinned=false;
  Memory()=default;Memory(size_t n,bool pin){allocate(n,pin);}
- void allocate(size_t n,bool pin){bytes=n;pinned=pin;if(!n)return;if(pin){auto r=cudaHostAlloc(&p,n,cudaHostAllocPortable);if(r!=cudaSuccess)throw std::runtime_error(std::string("cudaHostAlloc: ")+cudaGetErrorString(r));}else if(posix_memalign(&p,4096,n))throw std::bad_alloc();}
- ~Memory(){if(p){if(pinned)cudaFreeHost(p);else free(p);}} Memory(const Memory&)=delete;
+ void allocate(size_t n,bool pin){
+  bytes=n;pinned=pin;if(!n)return;
+  if(pin){auto r=cudaHostAlloc(&p,n,cudaHostAllocPortable);if(r!=cudaSuccess)throw std::runtime_error(std::string("cudaHostAlloc: ")+cudaGetErrorString(r));}
+  else{
+#ifdef _WIN32
+   p=_aligned_malloc(n,4096);if(!p)throw std::bad_alloc();
+#else
+   if(posix_memalign(&p,4096,n))throw std::bad_alloc();
+#endif
+  }
+ }
+ ~Memory(){if(p){if(pinned)cudaFreeHost(p);else{
+#ifdef _WIN32
+  _aligned_free(p);
+#else
+  free(p);
+#endif
+ }}} Memory(const Memory&)=delete;
 };
 struct LayerHash {int id;std::array<uint64_t,4> mul;std::array<int64_t,24> primes,offsets;};
 struct HashConfig {std::vector<int64_t> map;int64_t pad;std::array<LayerHash,2> layers;};
-struct Tensor {int fd=-1;uint64_t base=0,rows=0,stride=0,file_bytes=0;};
+struct Tensor {engram::FileHandle fd=engram::invalid_handle();uint64_t base=0,rows=0,stride=0,file_bytes=0;};
 struct ds41_engram_state {std::shared_ptr<HashConfig> config;std::vector<int64_t> history;};
 struct ds41_engram_store;
 struct ds41_engram_ticket {
@@ -44,7 +65,7 @@ struct ds41_engram_ticket {
 };
 struct ds41_engram_store {
  std::shared_ptr<HashConfig> hash=std::make_shared<HashConfig>();std::array<std::array<Tensor,2>,2> tensors;
- std::vector<int> files;unsigned qd,batch;bool pin;uint64_t capacity,live=0;Memory cache;
+ std::vector<engram::FileHandle> files;unsigned qd,batch;bool pin;uint64_t capacity,live=0;Memory cache;
  // s0ma change 118: readers, each its own ring and staging buffer. A ticket's batches of rows are read by up to
  // DS41_ENGRAM_READERS of them at once (default 4; 1 is the single reader as before), and each batch's pages that
  // are consecutive in the file go in one read of up to DS41_ENGRAM_RUN_PAGES pages (default 16; 1: page by page).
@@ -58,14 +79,43 @@ struct ds41_engram_store {
    auto meta=load_json(c.hash_json);require(meta.at("schema")=="ds41-engram-hash-v1","hash schema");hash->map=meta.at("token_map").get<std::vector<int64_t>>();hash->pad=meta.at("pad_id");require(hash->map.size()==129280&&meta.at("compressed_vocab_size")==99092&&meta.at("layers").size()==2,"hash vocabulary/layout");
    for(auto v:hash->map){require(v>=0&&v<99092,"invalid compressed token");}require(hash->pad>=0&&hash->pad<99092,"invalid pad");
    for(int l=0;l<2;++l){auto m=meta.at("layers").at(l);auto&h=hash->layers[l];h.id=m.at("layer");require(h.id==(l?14:1),"Engram layer order");h.mul=m.at("multipliers").get<std::array<uint64_t,4>>();h.primes=m.at("primes").get<std::array<int64_t,24>>();h.offsets=m.at("offsets").get<std::array<int64_t,24>>();int64_t off=0;for(int k=0;k<24;++k){require(h.primes[k]>0&&h.offsets[k]==off,"invalid prime layout");off+=h.primes[k];}for(auto v:h.mul)require(v&&v<=uint64_t(INT64_MAX)/99092,"invalid hash multiplier");}
-   auto index=load_json(c.index_json).at("weight_map"),receipt=load_json(c.integrity_json);require(receipt.at("complete").get<bool>(),"incomplete integrity receipt");require(receipt.at("root")==std::string(c.weight_root),"receipt weight root mismatch");std::unordered_map<std::string,Json> verified,headers;std::unordered_map<std::string,int> fds;std::unordered_map<std::string,uint64_t> starts,sizes;
+   auto index=load_json(c.index_json).at("weight_map"),receipt=load_json(c.integrity_json);require(receipt.at("complete").get<bool>(),"incomplete integrity receipt");
+   bool roots_match=(receipt.at("root").get<std::string>()==std::string(c.weight_root));
+#ifdef _WIN32
+   if(!roots_match){std::error_code ec;roots_match=std::filesystem::equivalent(std::filesystem::u8path(receipt.at("root").get<std::string>()),std::filesystem::u8path(c.weight_root),ec)&&!ec;}
+#endif
+   require(roots_match,"receipt weight root mismatch");
+   std::unordered_map<std::string,Json> verified,headers;std::unordered_map<std::string,engram::FileHandle> fds;std::unordered_map<std::string,uint64_t> starts,sizes;
    for(auto f:receipt.at("files"))if(f.value("ok",false))verified[f.at("path")]=f;
    for(int l=0;l<2;++l)for(int s=0;s<2;++s){std::string wanted="model.layers."+std::to_string(hash->layers[l].id)+".engram.embed."+(s?"weight_scale_inv":"weight");
     // Index uses the unchanged HF names. Also accept normalized exports when explicitly indexed.
     if(!index.contains(wanted)){std::string alt="layers."+std::to_string(hash->layers[l].id)+".engram.embed."+(s?"scale":"weight");require(index.contains(alt),"Engram tensor missing from index");wanted=alt;}
-    std::string shard=index.at(wanted),path=std::string(c.weight_root)+"/"+shard;require(shard.find("/")==std::string::npos&&shard!="..","invalid shard path");
-    if(!fds.count(shard)){int fd=open(path.c_str(),O_RDONLY|O_DIRECT|O_CLOEXEC|O_NOFOLLOW);if(fd<0)engram::sysfail("open Engram O_DIRECT");files.push_back(fd);struct stat st{};if(fstat(fd,&st))engram::sysfail("fstat Engram");require(verified.count(shard),"unverified Engram shard");auto v=verified.at(shard);uint64_t ns=uint64_t(st.st_mtim.tv_sec)*1000000000+st.st_mtim.tv_nsec;require(v.at("size").get<uint64_t>()==uint64_t(st.st_size)&&v.at("mtime_ns").get<uint64_t>()==ns,"stale Engram integrity receipt");
+    std::string shard=index.at(wanted),path=std::string(c.weight_root)+"/"+shard;require(shard.find("/")==std::string::npos&&shard.find("\\")==std::string::npos&&shard!="..","invalid shard path");
+    if(!fds.count(shard)){
+#ifdef _WIN32
+     std::wstring wpath=engram::utf8_to_wide(path);
+     HANDLE fd=CreateFileW(wpath.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED|FILE_FLAG_NO_BUFFERING|FILE_FLAG_RANDOM_ACCESS,nullptr);
+     if(fd==INVALID_HANDLE_VALUE)engram::winfail("open Engram NO_BUFFERING",GetLastError());
+     files.push_back(fd);
+     BY_HANDLE_FILE_INFORMATION info{};
+     if(!GetFileInformationByHandle(fd,&info))engram::winfail("GetFileInformationByHandle Engram",GetLastError());
+     uint64_t fsize=(uint64_t(info.nFileSizeHigh)<<32)|uint64_t(info.nFileSizeLow);
+     uint64_t ft=(uint64_t(info.ftLastWriteTime.dwHighDateTime)<<32)|uint64_t(info.ftLastWriteTime.dwLowDateTime);
+     constexpr uint64_t kWinEpochDiff=116444736000000000ULL;
+     uint64_t ns=ft>=kWinEpochDiff?(ft-kWinEpochDiff)*100ULL:0ULL;
+     require(verified.count(shard),"unverified Engram shard");auto v=verified.at(shard);
+     require(v.at("size").get<uint64_t>()==fsize&&v.at("mtime_ns").get<uint64_t>()==ns,"stale Engram integrity receipt");
+     HANDLE f=CreateFileW(wpath.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+     if(f==INVALID_HANDLE_VALUE)engram::winfail("open safetensors header",GetLastError());
+     uint64_t n=0;DWORD got=0;
+     if(!ReadFile(f,&n,8,&got,nullptr)||got!=8||!n||n>(128ull<<20)){CloseHandle(f);throw std::runtime_error("bad safetensors header length");}
+     std::string raw(n,'\0');size_t done=0;
+     while(done<n){DWORD chunk=DWORD(std::min<size_t>(n-done,64u<<20)),r=0;if(!ReadFile(f,raw.data()+done,chunk,&r,nullptr)||!r){CloseHandle(f);throw std::runtime_error("short safetensors header");}done+=r;}
+     CloseHandle(f);headers[shard]=Json::parse(raw);starts[shard]=8+n;fds[shard]=fd;sizes[shard]=fsize;
+#else
+     int fd=open(path.c_str(),O_RDONLY|O_DIRECT|O_CLOEXEC|O_NOFOLLOW);if(fd<0)engram::sysfail("open Engram O_DIRECT");files.push_back(fd);struct stat st{};if(fstat(fd,&st))engram::sysfail("fstat Engram");require(verified.count(shard),"unverified Engram shard");auto v=verified.at(shard);uint64_t ns=uint64_t(st.st_mtim.tv_sec)*1000000000+st.st_mtim.tv_nsec;require(v.at("size").get<uint64_t>()==uint64_t(st.st_size)&&v.at("mtime_ns").get<uint64_t>()==ns,"stale Engram integrity receipt");
      int f=open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);if(f<0)engram::sysfail("open safetensors header");uint64_t n=0;ssize_t got=pread(f,&n,8,0);if(got!=8||!n||n>(128ull<<20)){close(f);throw std::runtime_error("bad safetensors header length");}std::string raw(n,'\0');size_t done=0;while(done<n){auto r=pread(f,raw.data()+done,n-done,8+done);if(r<0&&errno==EINTR)continue;if(r<=0){close(f);throw std::runtime_error("short safetensors header");}done+=r;}close(f);headers[shard]=Json::parse(raw);starts[shard]=8+n;fds[shard]=fd;sizes[shard]=st.st_size;
+#endif
     }
     auto d=headers.at(shard).at(wanted);auto shape=d.at("shape").get<std::vector<uint64_t>>();require(shape.size()==2&&shape[1]==uint64_t(s?8:256),"Engram row shape");std::string dtype=d.at("dtype");require(s?(dtype=="F8_E8M0"||dtype=="F8_E8M0FNU"):(dtype=="F8_E4M3"||dtype=="F8_E4M3FN"),"Engram dtype");auto offsets=d.at("data_offsets").get<std::array<uint64_t,2>>();uint64_t bytes=shape[0]*shape[1];require(offsets[1]>=offsets[0]&&offsets[1]-offsets[0]==bytes&&starts[shard]+offsets[1]<=sizes[shard],"Engram tensor bounds");
     tensors[l][s]={fds[shard],starts[shard]+offsets[0],shape[0],shape[1],sizes[shard]};require(shape[0]==uint64_t(hash->layers[l].offsets[23]+hash->layers[l].primes[23]),"Engram rows vs layout");
@@ -74,9 +124,9 @@ struct ds41_engram_store {
     const char*r=std::getenv("DS41_ENGRAM_RUN_PAGES");const long m=r&&*r?std::atol(r):16;require(m>=1&&m<=256,"DS41_ENGRAM_RUN_PAGES: 1..256");
     run_pages=unsigned(m);for(long i=0;i<n;++i)readers.push_back(std::make_unique<Reader>(qd,size_t(batch)*4*4096));}
    stats.cache_capacity_rows=capacity;worker=std::thread([this]{run();});
-  }catch(...){for(int f:files)close(f);throw;}
+  }catch(...){for(auto f:files)engram::close_handle(f);throw;}
  }
- ~ds41_engram_store(){{std::lock_guard<std::mutex>g(mutex);stopping=true;}cv.notify_one();if(worker.joinable())worker.join();for(int f:files)close(f);
+ ~ds41_engram_store(){{std::lock_guard<std::mutex>g(mutex);stopping=true;}cv.notify_one();if(worker.joinable())worker.join();for(auto f:files)engram::close_handle(f);
   for(auto&b:pool)cudaFreeHost(b.second);}
  // s0ma change 97: pinned output buffers kept for the next tickets (pinning 50 MB took ~10 ms on the submitting
  // thread, before the ticket's reads could start), up to DS41_ENGRAM_POOL_MIB (256) in all

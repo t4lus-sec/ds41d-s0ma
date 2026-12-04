@@ -214,6 +214,49 @@ Useful flags:
 Every step is resumable. Once running, the OpenAI/Anthropic API is served on `http://127.0.0.1:18087/v1` (model ID
 `deepseek-v4.1-flash-1017`). Manage with `python3 scripts/run.py {start|stop|logs}`.
 
+### Native Windows (Windows 11 + MSVC 2022 + CUDA 13.4)
+
+Native Windows builds run `ds41d.exe` directly against the Windows CUDA driver (no WSL2 `/dev/dxg` WDDM virtualization
+overhead), using Win32 IOCP `FILE_FLAG_NO_BUFFERING` for NVMe reads, `VirtualAlloc` + `cudaHostRegister` for the
+dynamic-paged RAM tier, Windows CNG (`bcrypt`) for SHA-256 verification, and local loopback `tcp://127.0.0.1:18088`
+(`TCP_NODELAY`) between `ds41d.exe` and the API server.
+
+Prerequisites:
+- RTX PRO 6000 Blackwell (96 GB), 128 GB+ RAM, NVIDIA driver R615+, and CUDA Toolkit 13.4+
+- Visual Studio 2022 (with **Desktop development with C++**), CMake 3.24+ (optional: `ninja` for faster builds), and Python 3.12 or `uv`
+
+Plug-and-play install (PowerShell):
+
+```powershell
+git clone https://github.com/t4lus-sec/ds41d-s0ma.git ds41d
+cd ds41d
+powershell -ExecutionPolicy Bypass -File scripts\install_sero_windows.ps1 -SeroDir D:\path\to\0xSero-DeepSeek-V4.1-Flash-1017-EXL3-2.7bpw -MtpK2
+```
+
+(Omit `-SeroDir` to download 0xSero's quant + the 2 Engram shards automatically; add `-HostGib 96` if you want to pin
+the host tier size explicitly; add `-NoStart` to build without starting the server.)
+
+Manage the Windows service with:
+
+```powershell
+.venv\Scripts\python.exe scripts\run.py start    # detached background server (waits for /health)
+.venv\Scripts\python.exe scripts\run.py serve    # foreground mode (Ctrl+C stops cleanly)
+.venv\Scripts\python.exe scripts\run.py status
+.venv\Scripts\python.exe scripts\run.py logs
+.venv\Scripts\python.exe scripts\run.py stop
+```
+
+**Windows performance tip (TCC vs WDDM):** Because `ds41d` dispatches many small kernels and per-step host-to-GPU
+expert copies, **TCC mode** delivers full Linux-class speed (~85–90 tok/s) whereas WDDM adds submission latency
+(~55–75 tok/s). If your motherboard has an integrated GPU or a second display card driving your monitor, switch the
+RTX PRO 6000 to TCC mode from an elevated PowerShell prompt and reboot:
+
+```powershell
+nvidia-smi -dm 1
+```
+
+(Switch back anytime with `nvidia-smi -dm 0`.)
+
 ### Manual steps
 
 1. `scripts/setup.sh` and `.venv/bin/python scripts/download.py` (official checkpoint, 510 GB).

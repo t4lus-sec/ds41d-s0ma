@@ -177,7 +177,7 @@ def sha256(path, progress=None):
 def atomic_write(path, text):
     path = Path(path)
     temporary = path.with_name(path.name + ".partial")
-    temporary.write_text(text)
+    temporary.write_text(text, encoding="utf-8", newline="\n")
     temporary.replace(path)
 
 

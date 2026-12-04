@@ -52,13 +52,31 @@ def main():
     work = out / ".prepare-assets"
     work.mkdir(exist_ok=True)
     # Serialize writers to a given output. A cancelled invocation can be resumed.
-    import fcntl
-    with (work / "lock").open("w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            parser.error("Another prepare_assets process is writing this output")
-        execute(args, weights, out, work)
+    lock_path = work / "lock"
+    if sys.platform == "win32":
+        import msvcrt
+        with lock_path.open("a+") as lock:
+            lock.seek(0)
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                parser.error("Another prepare_assets process is writing this output")
+            try:
+                execute(args, weights, out, work)
+            finally:
+                try:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+    else:
+        import fcntl
+        with lock_path.open("w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                parser.error("Another prepare_assets process is writing this output")
+            execute(args, weights, out, work)
 
 
 def ensure_official_inference(weights, out, expected, log):
@@ -102,10 +120,13 @@ def execute(args, weights, out, work):
     # Qualified on CPython 3.12.3; any 3.12 works because the outputs are checked against the selected digests.
     if sys.version_info[:2] != (3, 12):
         raise ValueError(f"Use Python 3.12 for the pinned environment, got {sys.version.split()[0]}")
-    versions = {name: importlib.metadata.version(name) for name in PINS}
+    # tilelang and apache-tvm-ffi are Linux-only wheels and are never called by engram/rope export.
+    required_pins = {k: v for k, v in PINS.items()
+                     if sys.platform != "win32" or k not in ("tilelang", "apache-tvm-ffi")}
+    versions = {name: importlib.metadata.version(name) for name in required_pins}
     for name, version in versions.items():
-        if version.split("+")[0] != PINS[name]:
-            raise ValueError(f"{name}=={PINS[name]} required; found {version}. Install requirements-assets.txt")
+        if version.split("+")[0] != required_pins[name]:
+            raise ValueError(f"{name}=={required_pins[name]} required; found {version}. Install requirements-assets.txt")
     # Verify the official small inputs before executing checkpoint Python code.
     expected = json.loads((HELPERS / "input-identities.json").read_text())
     standalone_sero = integrity.is_sero_standalone(weights)
@@ -186,6 +207,14 @@ def execute(args, weights, out, work):
     step("rope-cuda", lambda: export("export-rope.py", "--rows", 1048576, "--output", out / "rope.bin"))
     for name, digest in GOLDEN.items():
         if integrity.sha256(out / name) != digest:
+            if sys.platform == "win32" and name == "rope.bin.json":
+                # On Windows, torch's local version tag (e.g. +cu130 vs +cu134) may differ; verify all payload invariants.
+                rm = json.loads((out / name).read_text(encoding="utf-8"))
+                if (rm.get("schema") == "ds41-rope-v1" and rm.get("rows") == 1048576
+                        and rm.get("sha256") == GOLDEN["rope.bin"]
+                        and rm.get("dtype") == "F32"
+                        and rm.get("layout") == "[2,rows,32,2] pure-SWA then compressed"):
+                    continue
             raise ValueError(f"{name} is not byte-identical to the selected export; check CUDA/PyTorch and tokenizer environment")
     if args.engram_library is None:
         log("Auxiliary uses the recorded frozen Engram library identity (not built by this command); see --engram-library")

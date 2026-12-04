@@ -8,7 +8,17 @@
 #include <tuple>
 #include <stdexcept>
 #include <unordered_set>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 #ifdef DS41_CUDA
 #include <cuda_runtime.h>
 #endif
@@ -373,6 +383,40 @@ HostBuffer::HostBuffer(size_t bytes, bool reg) : registered_(reg) {
     constexpr size_t huge = 2 * 1024 * 1024;
     if (!bytes || bytes > std::numeric_limits<size_t>::max() - 2 * huge) throw std::invalid_argument("host buffer size");
     bytes_ = (bytes + huge - 1) / huge * huge;
+#ifdef _WIN32
+    void* raw = VirtualAlloc(nullptr, bytes_ + huge, MEM_RESERVE, PAGE_READWRITE);
+    if (!raw) throw std::runtime_error("VirtualAlloc reserve failed (" + std::to_string(GetLastError()) + ")");
+    auto base = reinterpret_cast<uintptr_t>(raw);
+    auto aligned = (base + huge - 1) / huge * huge;
+    data_ = reinterpret_cast<void*>(aligned);
+    if (reg) {
+        if (!VirtualAlloc(data_, bytes_, MEM_COMMIT, PAGE_READWRITE)) {
+            DWORD err = GetLastError();
+            VirtualFree(raw, 0, MEM_RELEASE);
+            data_ = nullptr;
+            throw std::runtime_error("VirtualAlloc commit failed (" + std::to_string(err) + ")");
+        }
+        std::memset(data_, 0, bytes_);
+    }
+    device_ = data_;
+    if (reg) {
+#ifdef DS41_CUDA
+        auto rc = cudaHostRegister(data_, bytes_, cudaHostRegisterMapped);
+        if (rc == cudaSuccess) rc = cudaHostGetDevicePointer(&device_, data_, 0);
+        if (rc != cudaSuccess) {
+            cudaHostUnregister(data_);
+            (void)cudaGetLastError();
+            VirtualFree(raw, 0, MEM_RELEASE);
+            data_ = nullptr;
+            throw std::runtime_error(cudaGetErrorString(rc));
+        }
+#else
+        VirtualFree(raw, 0, MEM_RELEASE);
+        data_ = nullptr;
+        throw std::runtime_error("CUDA registration requested from CPU-only build");
+#endif
+    }
+#else
     void* raw = mmap(nullptr, bytes_ + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (raw == MAP_FAILED) throw std::runtime_error(std::strerror(errno));
     auto base = reinterpret_cast<uintptr_t>(raw);
@@ -398,12 +442,26 @@ HostBuffer::HostBuffer(size_t bytes, bool reg) : registered_(reg) {
         throw std::runtime_error("CUDA registration requested from CPU-only build");
 #endif
     }
+#endif
 }
 void HostBuffer::register_range(size_t offset, size_t len) const {
     if (registered_) return;
     if (!data_ || !len || (offset & 4095ULL) || (len & 4095ULL) || offset > bytes_ || len > bytes_ - offset)
         throw std::invalid_argument("host buffer register_range bounds/alignment");
     char* p = static_cast<char*>(data_) + offset;
+#ifdef _WIN32
+    if (!VirtualAlloc(p, len, MEM_COMMIT, PAGE_READWRITE))
+        throw std::runtime_error("VirtualAlloc commit range failed (" + std::to_string(GetLastError()) + ")");
+    std::memset(p, 0, len);
+#ifdef DS41_CUDA
+    auto rc = cudaHostRegister(p, len, cudaHostRegisterMapped);
+    if (rc != cudaSuccess) {
+        (void)cudaGetLastError();
+        VirtualFree(p, len, MEM_DECOMMIT);
+        throw std::runtime_error(cudaGetErrorString(rc));
+    }
+#endif
+#else
     madvise(p, len, MADV_HUGEPAGE);
     std::memset(p, 0, len);
 #ifdef DS41_CUDA
@@ -414,6 +472,7 @@ void HostBuffer::register_range(size_t offset, size_t len) const {
         throw std::runtime_error(cudaGetErrorString(rc));
     }
 #endif
+#endif
 }
 void HostBuffer::unregister_range(size_t offset, size_t len) const noexcept {
     if (registered_ || !data_ || !len || offset > bytes_ || len > bytes_ - offset) return;
@@ -421,12 +480,24 @@ void HostBuffer::unregister_range(size_t offset, size_t len) const noexcept {
 #ifdef DS41_CUDA
     if (cudaHostUnregister(p) != cudaSuccess) (void)cudaGetLastError();
 #endif
+#ifdef _WIN32
+    VirtualFree(p, len, MEM_DECOMMIT);
+#else
     madvise(p, len, MADV_DONTNEED);
+#endif
 }
 HostBuffer::~HostBuffer() {
 #ifdef DS41_CUDA
     if (registered_ && data_) cudaHostUnregister(data_);
 #endif
+#ifdef _WIN32
+    if (data_) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(data_, &mbi, sizeof(mbi)) && mbi.AllocationBase)
+            VirtualFree(mbi.AllocationBase, 0, MEM_RELEASE);
+    }
+#else
     if (data_) munmap(data_, bytes_);
+#endif
 }
 } // namespace ds41

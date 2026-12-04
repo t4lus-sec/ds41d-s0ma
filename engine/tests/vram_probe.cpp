@@ -1,12 +1,26 @@
 #include "ds41/engine.hpp"
 #include "ds41/hotpath/gate.hpp"
 #include <cuda_runtime_api.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <fstream>
 #include <iostream>
 #include <cstring>
 using namespace ds41e;
+#ifdef _WIN32
+static void checkpoint(const std::string &name){auto f=(void(*)(const char*))GetProcAddress(GetModuleHandleA(nullptr),"ds41_vram_checkpoint");if(f)f(name.c_str());}
+#else
 static void checkpoint(const std::string &name){auto f=(void(*)(const char*))dlsym(RTLD_DEFAULT,"ds41_vram_checkpoint");if(f)f(name.c_str());}
+#endif
 int main(int argc,char**argv){try{
  if(argc!=9)throw std::runtime_error("probe WEIGHTS RECEIPT ENGRAM ROPE EXPERTS AUX TOKENS OUT");
  Config c;c.weights=argv[1];c.receipt=argv[2];c.engram=argv[3];c.rope=argv[4];c.experts=argv[5];c.auxiliary=argv[6];

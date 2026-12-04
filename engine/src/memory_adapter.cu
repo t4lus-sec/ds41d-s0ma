@@ -306,7 +306,11 @@ MemoryAdapter::MemoryAdapter(const std::string &path) : p(std::make_unique<Impl>
     if (got != shape) throw std::runtime_error("DS41_MEMORY_ADAPTER: " + key + " has an unexpected shape");
     const uint64_t a = t.at("data_offsets").at(0).get<uint64_t>(), b = t.at("data_offsets").at(1).get<uint64_t>();
     std::vector<char> host(b - a);
+#ifdef _WIN32
+    if (_fseeki64(f, int64_t(8 + hn + a), SEEK_SET) || std::fread(host.data(), 1, b - a, f) != b - a)
+#else
     if (std::fseek(f, long(8 + hn + a), SEEK_SET) || std::fread(host.data(), 1, b - a, f) != b - a)
+#endif
       throw std::runtime_error("DS41_MEMORY_ADAPTER: short read of " + key);
     Dev d(b - a);
     ck(cudaMemcpy(d.p, host.data(), b - a, cudaMemcpyHostToDevice), "upload");

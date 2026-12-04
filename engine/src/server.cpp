@@ -13,27 +13,100 @@
 #include <functional>
 #include <future>
 #include <optional>
-#include <sys/time.h>
 #include <cstring>
-#include <fcntl.h>
 #include <iostream>
 #include <list>
 #include <map>
 #include <mutex>
 #include <numeric>
-#include <poll.h>
 #include <random>
 #include <stdexcept>
+#include <thread>
+#include <unordered_map>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
-#include <thread>
 #include <unistd.h>
-#include <unordered_map>
+#endif
 namespace ds41e {
 namespace {
 volatile std::sig_atomic_t stopping = 0;
 void stop_signal(int) { stopping = 1; }
+#ifdef _WIN32
+using SocketFd = SOCKET;
+using PollFd = WSAPOLLFD;
+constexpr SocketFd kInvalidSocket = INVALID_SOCKET;
+inline void close_sock(SocketFd s) { if (s != INVALID_SOCKET) closesocket(s); }
+inline void shutdown_sock(SocketFd s) { ::shutdown(s, SD_BOTH); }
+inline int sock_poll(PollFd *p, int ms) { return WSAPoll(p, 1, ms); }
+inline bool sock_interrupted() { return WSAGetLastError() == WSAEINTR; }
+inline bool sock_would_block() { int e = WSAGetLastError(); return e == WSAEWOULDBLOCK || e == WSAEINTR; }
+inline std::string sock_error_str() { return "WSA error " + std::to_string(WSAGetLastError()); }
+std::wstring utf8_to_wide(const std::string &s) {
+  if (s.empty()) return {};
+  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+  if (n <= 0) return std::wstring(s.begin(), s.end());
+  std::wstring out(size_t(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), out.data(), n);
+  return out;
+}
+struct WsaGuard {
+  WsaGuard() {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+      throw std::runtime_error("WSAStartup failed");
+  }
+  ~WsaGuard() { WSACleanup(); }
+};
+BOOL WINAPI win_ctrl_handler(DWORD) { stopping = 1; return TRUE; }
+#else
+using SocketFd = int;
+using PollFd = pollfd;
+constexpr SocketFd kInvalidSocket = -1;
+inline void close_sock(SocketFd s) { if (s >= 0) ::close(s); }
+inline void shutdown_sock(SocketFd s) { ::shutdown(s, SHUT_RDWR); }
+inline int sock_poll(PollFd *p, int ms) { return ::poll(p, 1, ms); }
+inline bool sock_interrupted() { return errno == EINTR; }
+inline bool sock_would_block() { return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK; }
+inline std::string sock_error_str() { return std::strerror(errno); }
+#endif
+bool parse_tcp_endpoint(const std::string &spec, std::string &host, uint16_t &port) {
+  if (spec.compare(0, 6, "tcp://") != 0) return false;
+  const std::string rest = spec.substr(6);
+  const auto colon = rest.rfind(':');
+  if (colon == std::string::npos || colon == 0 || colon + 1 >= rest.size())
+    throw std::invalid_argument("invalid tcp:// endpoint (want tcp://127.0.0.1:PORT): " + spec);
+  host = rest.substr(0, colon);
+  if (host == "localhost") host = "127.0.0.1";
+  const char *allow = std::getenv("DS41_ALLOW_NONLOCAL_TCP");
+  const bool allow_nonlocal = allow && std::string(allow) == "1";
+  if (!allow_nonlocal && host != "127.0.0.1")
+    throw std::invalid_argument("refusing non-loopback tcp bind without DS41_ALLOW_NONLOCAL_TCP=1: " + spec);
+  const std::string pstr = rest.substr(colon + 1);
+  char *end = nullptr;
+  long p = std::strtol(pstr.c_str(), &end, 10);
+  if (!end || *end || p < 1 || p > 65535)
+    throw std::invalid_argument("invalid tcp port in " + spec);
+  port = uint16_t(p);
+  return true;
+}
 double now() {
   return std::chrono::duration<double>(
              std::chrono::steady_clock::now().time_since_epoch())
@@ -150,7 +223,7 @@ std::vector<uint64_t> position_keys(const std::vector<int> &ids, const std::vect
   }
   return keys;
 }
-bool send_json(int fd, const Json &event,
+bool send_json(SocketFd fd, const Json &event,
                const std::function<bool()> &cancelled = {}) {
   auto raw = event.dump() + "\n";
   size_t pos = 0;
@@ -165,23 +238,28 @@ bool send_json(int fd, const Json &event,
     if (now() >= deadline) {
       // Never append a finish to an incomplete JSON frame. A stalled peer
       // becomes a transport error, and cannot retain the model lock forever.
-      shutdown(fd, SHUT_RDWR);
+      shutdown_sock(fd);
       return false;
     }
-    pollfd p{fd, POLLOUT, 0};
-    int ready = poll(&p, 1, 100);
-    if (ready < 0 && errno == EINTR)
+    PollFd p{fd, POLLOUT, 0};
+    int ready = sock_poll(&p, 100);
+    if (ready < 0 && sock_interrupted())
       continue;
     if (ready < 0 || p.revents & (POLLERR | POLLHUP | POLLNVAL))
       return false;
     if (!ready)
       continue;
+#ifdef _WIN32
+    int chunk = int(std::min<size_t>(raw.size() - pos, 1u << 20));
+    auto n = send(fd, raw.data() + pos, chunk, 0);
+#else
     auto n = send(fd, raw.data() + pos, raw.size() - pos, MSG_NOSIGNAL);
-    if (n < 0 && (errno == EINTR || errno == EAGAIN))
+#endif
+    if (n < 0 && sock_would_block())
       continue;
     if (n <= 0)
       return false;
-    pos += n;
+    pos += size_t(n);
   }
   return true;
 }
@@ -223,7 +301,7 @@ std::vector<int> verify_widths(const Json &op) {
   return out;
 }
 // Read no more than one bounded frame at a time, preserving pipelined controls.
-bool read_line(int fd, std::string &pending, std::string &line) {
+bool read_line(SocketFd fd, std::string &pending, std::string &line) {
   for (;;) {
     auto end = pending.find('\n');
     if (end != std::string::npos) {
@@ -235,28 +313,33 @@ bool read_line(int fd, std::string &pending, std::string &line) {
       return false;
     if (pending.size() > (256u << 20))
       throw std::invalid_argument("request frame exceeds 256 MiB");
-    pollfd p{fd, POLLIN, 0};
-    int r = poll(&p, 1, 100);
-    if (r < 0 && errno == EINTR)
+    PollFd p{fd, POLLIN, 0};
+    int r = sock_poll(&p, 100);
+    if (r < 0 && sock_interrupted())
       continue;
     if (r < 0 || p.revents & (POLLERR | POLLNVAL))
       return false;
     if (!r)
       continue;
     char buf[16384];
-    auto n = recv(fd, buf, sizeof(buf), 0);
-    if (n < 0 && (errno == EINTR || errno == EAGAIN))
+    auto n = recv(fd, buf, int(sizeof(buf)), 0);
+    if (n < 0 && sock_would_block())
       continue;
     if (n <= 0)
       return false;
-    pending.append(buf, n);
+    pending.append(buf, size_t(n));
   }
 }
-bool disconnected(int fd) {
+bool disconnected(SocketFd fd) {
   char c;
+#ifdef _WIN32
+  int n = recv(fd, &c, 1, MSG_PEEK);
+  return n == 0 || (n < 0 && !sock_would_block());
+#else
   int n = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
   return n == 0 ||
          (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+#endif
 }
 struct Live {
   std::atomic<bool> cancel{false};
@@ -556,8 +639,16 @@ class Service {
     return v;
   }
   static int64_t mtime_ns(const std::string &path) {
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (!GetFileAttributesExW(utf8_to_wide(path).c_str(), GetFileExInfoStandard, &fa)) return 0;
+    uint64_t ft = (uint64_t(fa.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(fa.ftLastWriteTime.dwLowDateTime);
+    constexpr uint64_t kWinEpochDiff = 116444736000000000ULL;
+    return ft >= kWinEpochDiff ? int64_t((ft - kWinEpochDiff) * 100ULL) : 0;
+#else
     struct stat st {};
     return ::stat(path.c_str(), &st) ? 0 : int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
+#endif
   }
   // the header up to the keys: (tag, conversation, keys); false when not a conversation file
   static bool read_header(std::istream &in, std::string &tag, std::string &conversation, std::vector<int> &inputs,
@@ -593,7 +684,9 @@ class Service {
     disk_budget = uint64_t(g * double(uint64_t(1) << 30));
     std::error_code ec;
     std::filesystem::create_directories(disk_dir, ec);
+#ifndef _WIN32
     ::chmod(disk_dir.c_str(), 0700);   // the files hold s0ma's token ids
+#endif
     size_t ours = 0;
     for (auto &f : std::filesystem::directory_iterator(disk_dir, ec)) {
       const std::string path = f.path().string();
@@ -680,9 +773,11 @@ class Service {
       bool ok = false;
       try {
         {
+#ifndef _WIN32
           const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
           if (fd < 0) throw std::runtime_error("open " + tmp);
           ::close(fd);
+#endif
           std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
           WriteBuf sink(file.rdbuf(), active, job.at + std::chrono::seconds(60));
           std::ostream out(&sink);
@@ -701,6 +796,21 @@ class Service {
           file.flush();
           if (!out || !file) throw std::runtime_error("write " + tmp + " (disk full?)");
         }
+#ifdef _WIN32
+        {
+          HANDLE h = CreateFileW(utf8_to_wide(tmp).c_str(), GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+          if (h == INVALID_HANDLE_VALUE || !FlushFileBuffers(h)) {
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            throw std::runtime_error("FlushFileBuffers " + tmp);
+          }
+          CloseHandle(h);
+        }
+        if (!MoveFileExW(utf8_to_wide(tmp).c_str(), utf8_to_wide(path).c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+          throw std::runtime_error("MoveFileExW " + tmp);
+#else
         {   // on the drive before the name is: a crash leaves the old file or the new one, never half of it
           const int fd = ::open(tmp.c_str(), O_RDONLY | O_CLOEXEC);
           if (fd < 0 || ::fdatasync(fd)) { if (fd >= 0) ::close(fd); throw std::runtime_error("fdatasync " + tmp); }
@@ -708,6 +818,7 @@ class Service {
           ::close(fd);
         }
         std::filesystem::rename(tmp, path);
+#endif
         ok = true;
       } catch (const std::exception &x) {
         std::error_code ec;
@@ -810,7 +921,21 @@ class Service {
       std::lock_guard<std::mutex> l(disk_m);
       disk_read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       ++disk_loads;
+#ifdef _WIN32
+      {
+        HANDLE h = CreateFileW(utf8_to_wide(path).c_str(), FILE_WRITE_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+          FILETIME ft{};
+          GetSystemTimeAsFileTime(&ft);
+          SetFileTime(h, nullptr, nullptr, &ft);
+          CloseHandle(h);
+        }
+      }
+#else
       ::utimensat(AT_FDCWD, path.c_str(), nullptr, 0);   // least recently used is by mtime, across restarts too
+#endif
       for (auto &d : disk) if (d.path == path) d.used = mtime_ns(path);
       return e;
     } catch (const std::exception &x) {
@@ -864,7 +989,7 @@ public:
   // (each one row, verify_multi). Jobs of a worse priority wait while better ones run, unless DS41_BATCH_LOWER=1.
   // With DS41_LIVE_SLOTS=1 one request runs at a time, as before.
   struct Job {
-    int fd = -1;
+    SocketFd fd = kInvalidSocket;
     std::string id, verb, conversation, draft_mode;
     Json op;
     std::vector<int> ids;
@@ -1054,7 +1179,7 @@ public:
     { std::lock_guard<std::mutex> l(J.m); J.done = true; }
     J.cv.notify_all();
   }
-  void handle(int fd) {
+  void handle(SocketFd fd) {
     auto job = std::make_shared<Job>();
     Job &J = *job;
     J.fd = fd;
@@ -1186,7 +1311,7 @@ public:
       std::lock_guard<std::mutex> lock(registry_mutex);
       live.erase(J.id);
     }
-    close(fd);
+    close_sock(fd);
     --connections;
   }
   void schedule_loop() {
@@ -2786,31 +2911,79 @@ std::unique_ptr<Forward> make_replay(const std::string &path) {
 void serve(const std::string &path, std::unique_ptr<Forward> model,
            int max_context, bool prefix_cache, bool prefix_any_conversation,
            size_t prefill_dense_batch) {
-  if (path.size() >= sizeof(sockaddr_un::sun_path))
-    throw std::invalid_argument("Unix socket path too long");
-  int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (listener < 0)
-    throw std::runtime_error("socket failed");
-  sockaddr_un addr{};
-  addr.sun_family = AF_UNIX;
-  std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
-  // Refuse to replace any preexisting socket/file: another process may own it.
-  if (bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr))) {
-    close(listener);
-    throw std::runtime_error(
-        "socket bind failed (remove only your own stale socket): " +
-        std::string(strerror(errno)));
-  }
-  chmod(path.c_str(), 0600);
-  if (listen(listener, 64)) {
-    close(listener);
-    unlink(path.c_str());
-    throw std::runtime_error("listen failed");
+#ifdef _WIN32
+  WsaGuard wsa_guard;
+#endif
+  std::string tcp_host;
+  uint16_t tcp_port = 0;
+  const bool is_tcp = parse_tcp_endpoint(path, tcp_host, tcp_port);
+  SocketFd listener = kInvalidSocket;
+  if (is_tcp) {
+#ifdef _WIN32
+    listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#else
+    listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+#endif
+    if (listener == kInvalidSocket)
+      throw std::runtime_error("socket failed: " + sock_error_str());
+    int one = 1;
+#ifdef _WIN32
+    setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char *>(&one), sizeof(one));
+#else
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#endif
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(tcp_port);
+    if (inet_pton(AF_INET, tcp_host.c_str(), &addr.sin_addr) != 1) {
+      close_sock(listener);
+      throw std::invalid_argument("invalid IPv4 address: " + tcp_host);
+    }
+    if (bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr))) {
+      const std::string err = sock_error_str();
+      close_sock(listener);
+      throw std::runtime_error("tcp bind failed (" + path + "): " + err);
+    }
+    if (listen(listener, 64)) {
+      const std::string err = sock_error_str();
+      close_sock(listener);
+      throw std::runtime_error("listen failed: " + err);
+    }
+  } else {
+#ifdef _WIN32
+    throw std::invalid_argument("Windows requires tcp://127.0.0.1:PORT for --socket (got " + path + ")");
+#else
+    if (path.size() >= sizeof(sockaddr_un::sun_path))
+      throw std::invalid_argument("Unix socket path too long");
+    listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listener < 0)
+      throw std::runtime_error("socket failed");
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    // Refuse to replace any preexisting socket/file: another process may own it.
+    if (bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr))) {
+      close(listener);
+      throw std::runtime_error(
+          "socket bind failed (remove only your own stale socket): " +
+          std::string(strerror(errno)));
+    }
+    chmod(path.c_str(), 0600);
+    if (listen(listener, 64)) {
+      close(listener);
+      unlink(path.c_str());
+      throw std::runtime_error("listen failed");
+    }
+#endif
   }
   stopping = 0;
   std::signal(SIGTERM, stop_signal);
   std::signal(SIGINT, stop_signal);
+#ifdef _WIN32
+  SetConsoleCtrlHandler(win_ctrl_handler, TRUE);
+#else
   std::signal(SIGPIPE, SIG_IGN);
+#endif
   Service service(std::move(model), max_context, prefix_cache, prefix_any_conversation,
                   prefill_dense_batch);
   struct Worker {
@@ -2826,15 +2999,27 @@ void serve(const std::string &path, std::unique_ptr<Forward> model,
         i = workers.erase(i);
       } else
         ++i;
-    pollfd p{listener, POLLIN, 0};
-    if (poll(&p, 1, 100) <= 0)
+    PollFd p{listener, POLLIN, 0};
+    if (sock_poll(&p, 100) <= 0)
       continue;
-    int client =
+#ifdef _WIN32
+    SocketFd client = accept(listener, nullptr, nullptr);
+    if (client == kInvalidSocket)
+      continue;
+    u_long nonblock = 1;
+    ioctlsocket(client, FIONBIO, &nonblock);
+#else
+    SocketFd client =
         accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (client < 0)
       continue;
+#endif
+    if (is_tcp) {
+      int one = 1;
+      setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&one), sizeof(one));
+    }
     if (service.connections >= 64) {
-      close(client);
+      close_sock(client);
       continue;
     }
     ++service.connections;
@@ -2845,9 +3030,12 @@ void serve(const std::string &path, std::unique_ptr<Forward> model,
                        }),
                        done});
   }
-  close(listener);
+  close_sock(listener);
   for (auto &w : workers)
     w.thread.join();
-  unlink(path.c_str());
+#ifndef _WIN32
+  if (!is_tcp)
+    unlink(path.c_str());
+#endif
 }
 } // namespace ds41e

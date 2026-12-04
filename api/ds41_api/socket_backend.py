@@ -9,9 +9,10 @@ Protocol (contracts/backend-api.md):
 
 import asyncio
 import json
+import socket as _socket
 import uuid
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Union
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple, Union
 
 from .backend import (
     Backend,
@@ -47,8 +48,35 @@ def _submit_line(
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _parse_tcp(endpoint: str) -> Optional[Tuple[str, int]]:
+    if not endpoint.startswith("tcp://"):
+        return None
+    rest = endpoint[6:]
+    host, sep, port_s = rest.rpartition(":")
+    if not sep or not host:
+        raise ValueError(f"invalid tcp:// endpoint: {endpoint!r}")
+    return host, int(port_s)
+
+
+async def _open_connection(
+    endpoint: str,
+) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    tcp = _parse_tcp(endpoint)
+    if tcp is not None:
+        host, port = tcp
+        reader, writer = await asyncio.open_connection(host, port, limit=256 << 20)
+        sock = writer.get_extra_info("socket")
+        if sock is not None:
+            try:
+                sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        return reader, writer
+    return await asyncio.open_unix_connection(endpoint, limit=256 << 20)
+
+
 class SocketBackend(Backend):
-    """Client side: speaks the JSON-lines protocol over a Unix socket."""
+    """Client side: speaks the JSON-lines protocol over a Unix socket or tcp://host:port."""
 
     def __init__(self, socket_path: Union[str, Path]):
         self.socket_path = str(socket_path)
@@ -57,7 +85,7 @@ class SocketBackend(Backend):
 
     async def _ensure_control(self) -> None:
         if self._control_writer is None or self._control_writer.is_closing():
-            self._control_reader, self._control_writer = await asyncio.open_unix_connection(
+            self._control_reader, self._control_writer = await _open_connection(
                 self.socket_path
             )
 
@@ -71,7 +99,7 @@ class SocketBackend(Backend):
         priority: Optional[int] = None,
     ) -> BackendStream:
         request_id = request_id or uuid.uuid4().hex
-        reader, writer = await asyncio.open_unix_connection(self.socket_path)
+        reader, writer = await _open_connection(self.socket_path)
         line = _submit_line(request_id, token_ids, sampling, images, conversation_id, priority)
         writer.write(line.encode("utf-8") + b"\n")
         await writer.drain()
@@ -115,7 +143,7 @@ class SocketBackend(Backend):
     async def _control_op(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """One control op on its own connection (s0ma change 109): the engine
         answers one line, which may wait for its scheduler's current step."""
-        reader, writer = await asyncio.open_unix_connection(self.socket_path)
+        reader, writer = await _open_connection(self.socket_path)
         try:
             writer.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
             await writer.drain()
@@ -164,12 +192,16 @@ async def serve_socket(
 ) -> None:
     """Server side: expose any Backend over the JSON-lines protocol.
 
-    Runs until cancelled. Binds a Unix socket at socket_path (unlinked first).
+    Runs until cancelled. Binds tcp://host:port or a Unix socket at socket_path.
     """
-    path = Path(socket_path)
-    if path.exists():
-        path.unlink()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    endpoint = str(socket_path)
+    tcp = _parse_tcp(endpoint)
+    path: Optional[Path] = None
+    if tcp is None:
+        path = Path(socket_path)
+        if path.exists():
+            path.unlink()
+        path.parent.mkdir(parents=True, exist_ok=True)
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -250,11 +282,16 @@ async def serve_socket(
             except Exception:
                 pass
 
-    server = await asyncio.start_unix_server(handle, str(path), limit=256 << 20)  # image frames
+    if tcp is not None:
+        server = await asyncio.start_server(handle, tcp[0], tcp[1], limit=256 << 20)
+    else:
+        assert path is not None
+        server = await asyncio.start_unix_server(handle, str(path), limit=256 << 20)  # image frames
     if start_event is not None:
         start_event.set()
     try:
         async with server:
             await server.serve_forever()
     finally:
-        path.unlink(missing_ok=True)
+        if path is not None:
+            path.unlink(missing_ok=True)

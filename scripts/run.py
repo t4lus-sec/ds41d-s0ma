@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Loopback DeepSeek-V4.1-Flash-1017 server: ds41d plus the OpenAI/Anthropic API, the measured profile, no swap."""
 import argparse
+import ctypes
 import json
 import math
 import os
@@ -8,12 +9,14 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import socket as _socket
 import subprocess
 import sys
 import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+IS_WIN = sys.platform == 'win32'
 GIB = 1 << 30
 # VRAM expert-cache layout: which experts are pinned in VRAM or RAM, per layer, including the MTP layer the
 # drafter uses (docs/engine.md#expert-residency).
@@ -200,6 +203,24 @@ def placement_slots(path):
 
 
 def meminfo():
+    if IS_WIN:
+        class _MemStatus(ctypes.Structure):
+            _fields_ = [
+                ('dwLength', ctypes.c_ulong),
+                ('dwMemoryLoad', ctypes.c_ulong),
+                ('ullTotalPhys', ctypes.c_ulonglong),
+                ('ullAvailPhys', ctypes.c_ulonglong),
+                ('ullTotalPageFile', ctypes.c_ulonglong),
+                ('ullAvailPageFile', ctypes.c_ulonglong),
+                ('ullTotalVirtual', ctypes.c_ulonglong),
+                ('ullAvailVirtual', ctypes.c_ulonglong),
+                ('ullAvailExtendedVirtual', ctypes.c_ulonglong),
+            ]
+        ms = _MemStatus()
+        ms.dwLength = ctypes.sizeof(_MemStatus)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+            raise OSError('GlobalMemoryStatusEx failed')
+        return {'MemTotal': int(ms.ullTotalPhys), 'MemAvailable': int(ms.ullAvailPhys)}
     return {l.split(':')[0]: int(l.split()[1]) * 1024 for l in Path('/proc/meminfo').read_text().splitlines()}
 
 
@@ -210,15 +231,31 @@ def host_gib(cfg):
 
 
 def cuda_home():
+    if IS_WIN:
+        for var in ('CUDA_HOME', 'CUDA_PATH'):
+            if os.environ.get(var):
+                return Path(os.environ[var])
+        base = Path(r'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA')
+        if (base / 'v13.4').is_dir():
+            return base / 'v13.4'
+        if base.is_dir():
+            cands = sorted((p for p in base.glob('v13.*') if p.is_dir()), reverse=True)
+            if cands:
+                return cands[0]
+        return base / 'v13.4'
     return Path(os.environ.get('CUDA_HOME', '/usr/local/cuda-13.4'))
 
 
 def cuda_lib():
+    if IS_WIN:
+        return cuda_home() / 'bin'
     return cuda_home() / 'targets/x86_64-linux/lib'
 
 
 def p2p_enabled():
     """The nvidia module options that gds/enable-p2p.sh sets (static BAR1, no write-combined IO mappings)."""
+    if IS_WIN:
+        return False
     try:
         dwords = Path('/sys/module/nvidia/parameters/NVreg_RegistryDwords').read_text()
     except OSError:
@@ -227,12 +264,16 @@ def p2p_enabled():
 
 
 def gds(cfg):
+    if IS_WIN:
+        return False
     return p2p_enabled() if cfg['gds'] == 'auto' else cfg['gds']
 
 
 def mount_needs_shim(path):
     """cuFile requires data=ordered to be visible on ext4. The kernel prints data= only when it was passed at
     mount time, so an ext4 mount in the default (ordered) mode looks unsupported without the shim."""
+    if IS_WIN:
+        return False
     best, options = '', ''
     for line in Path('/proc/self/mountinfo').read_text().splitlines():
         left, _, right = line.partition(' - ')
@@ -244,7 +285,17 @@ def mount_needs_shim(path):
 
 
 def runtime_dir(cfg):
+    if IS_WIN:
+        base = Path(os.environ.get('LOCALAPPDATA') or str(Path.home() / 'AppData' / 'Local'))
+        return base / 'ds41d' / cfg['unit']
     return Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')) / cfg['unit']
+
+
+def engine_socket(cfg):
+    if IS_WIN:
+        port = int(cfg.get('engine_port', cfg['port'] + 1))
+        return f'tcp://127.0.0.1:{port}'
+    return runtime_dir(cfg) / 'engine.sock'
 
 
 def cufile_config(cfg):
@@ -261,11 +312,14 @@ def command(cfg, socket):
     k3 = cfg['experts'] == 'k3'
     k2 = cfg['experts'] == 'k2'
     mixed = cfg['experts'] in ('mixed', 'sero')
-    cmd = [str(dist / 'ds41d'), 'serve', '--socket', str(socket),
+    exe = dist / ('ds41d.exe' if IS_WIN else 'ds41d')
+    engram_lib = dist / ('ds41_engram.dll' if IS_WIN else 'libds41_engram.so')
+    fuse_head_lib = dist / ('ds41_fuse_head.dll' if IS_WIN else 'libds41_fuse_head.so')
+    cmd = [str(exe), 'serve', '--socket', str(socket),
            '--weights', cfg['weights'], '--receipt', str(assets / 'full-integrity.json'),
            '--auxiliary', str(assets / 'auxiliary.json'), '--engram', str(assets / 'engram.json'),
            '--rope', str(assets / 'rope.bin'), '--experts', str(assets / 'records.tsv'),
-           '--engram-lib', str(dist / 'libds41_engram.so'), '--fused-head', str(dist / 'libds41_fuse_head.so'),
+           '--engram-lib', str(engram_lib), '--fused-head', str(fuse_head_lib),
            '--placement', str(K3_PLACEMENT if k3 else K2_PLACEMENT if k2 else mixed_placement(cfg) if mixed else PLACEMENT),
            '--expert-slots', str(K3_EXPERT_SLOTS if k3 else K2_EXPERT_SLOTS if k2 else
                                  placement_slots(mixed_placement(cfg)) if mixed else EXPERT_SLOTS),
@@ -565,7 +619,12 @@ def environment(cfg, render=True):
     env.setdefault('DS41_CONVERSATIONS_GIB',
                    str(max(1, -(-2 * cfg['max_context'] * 1024 // 2**30) + 1) if cfg['max_context'] > 262144 else 1))
     # the pinned cuBLAS pair (dist/blas) before CUDA 13.4's own libraries (cudart, cuFile)
-    env['LD_LIBRARY_PATH'] = f'{dist}:{dist}/blas:{cuda_lib()}'
+    if IS_WIN:
+        extra_bins = [str(dist), str(cuda_home() / 'bin'), str(cuda_home() / 'bin' / 'x64')]
+        cur_path = env.get('PATH', '')
+        env['PATH'] = os.pathsep.join(extra_bins + ([cur_path] if cur_path else []))
+    else:
+        env['LD_LIBRARY_PATH'] = f'{dist}:{dist}/blas:{cuda_lib()}'
     # s0ma change 81: the conversations saved to disk (ds41d's server: a restarted engine reads none of a known prompt
     # again), keyed by a tag of everything that shapes a conversation's state; a lab --env DS41_CONVERSATIONS_* wins
     # (the lab turns the disk off: its benchmark prompts must be read cold every run)
@@ -607,13 +666,13 @@ def conversations_tag(cfg, env):
             i += 2
             continue
         parts.append(cmd[i])
-        if str(cmd[i]).startswith('/'):
+        if Path(str(cmd[i])).is_absolute():
             parts.append(stamp(cmd[i]))
         i += 1
     for k in sorted(env):
         if k.startswith('DS41_') and not k.startswith('DS41_CONVERSATIONS'):
             parts.append(f'{k}={env[k]}')
-            if str(env[k]).startswith('/'):
+            if Path(str(env[k])).is_absolute():
                 parts.append(stamp(env[k]))
                 for ext in ('.safetensors', '.json'):
                     if Path(f'{env[k]}{ext}').exists():
@@ -647,7 +706,8 @@ def probes(cfg):
 
 
 def api_command(cfg, socket):
-    return [str(ROOT / '.venv/bin/python'), '-m', 'ds41_api.server', '--backend', 'socket', '--socket', str(socket),
+    venv_py = ROOT / ('.venv/Scripts/python.exe' if IS_WIN else '.venv/bin/python')
+    return [str(venv_py), '-m', 'ds41_api.server', '--backend', 'socket', '--socket', str(socket),
             '--tokenizer', str(Path(cfg['weights']) / 'tokenizer.json'), '--model', cfg['model_id'],
             '--host', '127.0.0.1', '--port', str(cfg['port']),
             # s0ma change 91: as many requests reach the engine as it keeps live slots (it queues the rest itself)
@@ -657,13 +717,17 @@ def api_command(cfg, socket):
 
 
 def preflight(cfg):
-    if sys.platform != 'linux':
-        raise RuntimeError('This profile requires Linux, NVIDIA CUDA and cgroup v2')
+    if sys.platform not in ('linux', 'win32'):
+        raise RuntimeError('This profile requires Linux or Windows with NVIDIA CUDA')
     dist = Path(cfg['build']) / 'dist'
-    if not (dist / 'ds41d').exists():
-        raise RuntimeError('Build first: scripts/build.sh')
-    if not (ROOT / '.venv/bin/python').exists():
-        raise RuntimeError('Create the API environment first: scripts/setup.sh')
+    exe = dist / ('ds41d.exe' if IS_WIN else 'ds41d')
+    if not exe.exists():
+        hint = 'scripts\\build_windows.ps1' if IS_WIN else 'scripts/build.sh'
+        raise RuntimeError(f'Build first: {hint}')
+    venv_py = ROOT / ('.venv/Scripts/python.exe' if IS_WIN else '.venv/bin/python')
+    if not venv_py.exists():
+        hint = 'scripts\\install_sero_windows.ps1' if IS_WIN else 'scripts/setup.sh'
+        raise RuntimeError(f'Create the API environment first: {hint}')
     if cfg['experts'] == 'k3' and not (Path(cfg['k3_bank']) / 'records-k3.tsv').exists():
         raise RuntimeError(f'No 3-bit expert bank at {cfg["k3_bank"]}: run scripts/k3_bank.py fetch {cfg["k3_bank"]}')
     if cfg['experts'] == 'k2' and not K2_PLACEMENT.exists():
@@ -675,9 +739,10 @@ def preflight(cfg):
                            '--k2 K2_BANK --k3 K3_BANK')
     if cfg['experts'] == 'k2' and not (Path(cfg['k2_bank']) / 'records-k2.tsv').exists():
         raise RuntimeError(f'No 2-bit expert bank at {cfg["k2_bank"]}: run scripts/k2_bank.py fetch {cfg["k2_bank"]}')
-    aux = json.loads((Path(cfg['assets']) / 'auxiliary.json').read_text())
-    if aux['weight_root'] != cfg['weights']:
-        raise RuntimeError(f'The assets were prepared for {aux["weight_root"]}; run scripts/build.sh again')
+    aux = json.loads((Path(cfg['assets']) / 'auxiliary.json').read_text(encoding='utf-8'))
+    if Path(aux['weight_root']).resolve() != Path(cfg['weights']).resolve():
+        hint = 'scripts\\build_windows.ps1' if IS_WIN else 'scripts/build.sh'
+        raise RuntimeError(f'The assets were prepared for {aux["weight_root"]}; run {hint} again')
     gpu = subprocess.check_output(['nvidia-smi', '--query-gpu=name,memory.total,memory.used',
                                    '--format=csv,noheader,nounits'], text=True).strip().splitlines()
     if len(gpu) != 1 or 'RTX PRO 6000 Blackwell' not in gpu[0] or int(gpu[0].split(',')[1]) < 97000:
@@ -705,17 +770,30 @@ def preflight(cfg):
         if mem['MemAvailable'] < (tier + 4) * GIB:
             raise RuntimeError(f'Need {tier + 4} GiB available RAM for a {tier} GiB pinned expert tier; '
                                f'{mem["MemAvailable"] / GIB:.1f} GiB is available')
-        if not Path('/sys/fs/cgroup/cgroup.controllers').exists():
+        if not IS_WIN and not Path('/sys/fs/cgroup/cgroup.controllers').exists():
             raise RuntimeError('cgroup v2 is required to enforce MemorySwapMax=0')
         tier_desc = f'{tier} GiB pinned RAM tier'
+    if IS_WIN:
+        try:
+            dm = subprocess.check_output(
+                ['nvidia-smi', '--query-gpu=driver_model.current', '--format=csv,noheader'],
+                text=True).strip().splitlines()[0].strip()
+            if dm.upper() == 'WDDM':
+                print('Note: RTX PRO 6000 is running in WDDM mode. If another GPU/iGPU drives your monitor, '
+                      'switching this card to TCC mode (Admin: `nvidia-smi -dm 1` + reboot) removes WDDM '
+                      'submission latency and unlocks full Linux-class speed.', flush=True)
+        except (OSError, subprocess.SubprocessError, IndexError):
+            pass
     mode = ('GDS P2P' + (' + mountinfo shim' if mount_needs_shim(Path(cfg['weights'])) else '')) if gds(cfg) \
-        else 'host bounce (GDS off; see docs/gds.md)'
+        else ('Win32 IOCP NO_BUFFERING' if IS_WIN else 'host bounce (GDS off; see docs/gds.md)')
     print(f'Preflight passed: idle RTX PRO 6000, {tier_desc}, NVMe reads: {mode}.', flush=True)
 
 
 def evict_page_cache(path):
     """Drop the checkpoint's clean page cache before pinning the RAM tier, so pinning does not start with
     reclaim pressure (systemd-oomd acts on sustained pressure)."""
+    if not hasattr(os, 'posix_fadvise'):
+        return
     for root, _, files in os.walk(path):
         for name in files:
             try:
@@ -728,14 +806,27 @@ def evict_page_cache(path):
                 os.close(fd)
 
 
+def _tcp_ready(endpoint):
+    host, port_s = endpoint[6:].rsplit(':', 1)
+    try:
+        with _socket.create_connection((host, int(port_s)), timeout=1.0):
+            return True
+    except OSError:
+        return False
+
+
 def serve(cfg):
-    if not pageable_host(cfg):
+    if not IS_WIN and not pageable_host(cfg):
         cgroup = Path('/sys/fs/cgroup') / Path('/proc/self/cgroup').read_text().strip().split('::')[1].lstrip('/')
         if (cgroup / 'memory.swap.max').read_text().strip() != '0':
             raise RuntimeError('Refusing to pin experts without effective memory.swap.max=0')
-    socket = runtime_dir(cfg) / 'engine.sock'
-    socket.parent.mkdir(parents=True, exist_ok=True)
-    socket.unlink(missing_ok=True)
+    sock = engine_socket(cfg)
+    is_tcp = isinstance(sock, str) and sock.startswith('tcp://')
+    if not is_tcp:
+        sock.parent.mkdir(parents=True, exist_ok=True)
+        sock.unlink(missing_ok=True)
+    else:
+        runtime_dir(cfg).mkdir(parents=True, exist_ok=True)
     evict_page_cache(cfg['weights'])
     if cfg['experts'] == 'k3':
         evict_page_cache(cfg['k3_bank'])
@@ -743,15 +834,25 @@ def serve(cfg):
         evict_page_cache(cfg['k2_bank'])
     if cfg['experts'] in ('mixed', 'sero'):
         evict_page_cache(str(bank_dir(cfg)))
-    argv = command(cfg, socket)
+    argv = command(cfg, sock)
     print(shlex.join(argv), flush=True)
-    engine = subprocess.Popen(argv, env=environment(cfg))
+    popen_kw = {'env': environment(cfg)}
+    if IS_WIN:
+        popen_kw['creationflags'] = subprocess.CREATE_NEW_PROCESS_GROUP
+    engine = subprocess.Popen(argv, **popen_kw)
     api = None
 
     def stop(*_):
-        for p in (api, engine):
-            if p and p.poll() is None:
-                p.terminate()
+        if api and api.poll() is None:
+            api.terminate()
+        if engine and engine.poll() is None:
+            if IS_WIN:
+                try:
+                    engine.send_signal(signal.CTRL_BREAK_EVENT)
+                except OSError:
+                    engine.terminate()
+            else:
+                engine.terminate()
         for p in (api, engine):
             if p:
                 try:
@@ -761,14 +862,16 @@ def serve(cfg):
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    if hasattr(signal, 'SIGBREAK'):
+        signal.signal(signal.SIGBREAK, stop)
     deadline = time.time() + 900
-    while not socket.exists():
+    while not (_tcp_ready(sock) if is_tcp else sock.exists()):
         if engine.poll() is not None:
             raise SystemExit(f'ds41d exited while loading (rc={engine.returncode})')
         if time.time() > deadline:
             stop()
         time.sleep(1)
-    argv = api_command(cfg, socket)
+    argv = api_command(cfg, sock)
     print(shlex.join(argv), flush=True)
     api = subprocess.Popen(argv, cwd=ROOT / 'api')
     while True:
@@ -779,11 +882,42 @@ def serve(cfg):
         time.sleep(2)
 
 
-def wait_ready(cfg):
+def _win_pid_alive(pid):
+    if not pid or pid <= 0:
+        return False
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not h:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        if not ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+            return False
+        return code.value == STILL_ACTIVE
+    finally:
+        ctypes.windll.kernel32.CloseHandle(h)
+
+
+def _win_read_pid(cfg):
+    p = runtime_dir(cfg) / 'serve.pid'
+    if not p.exists():
+        return None
+    try:
+        return int(p.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def wait_ready(cfg, pid=None):
     url = f'http://127.0.0.1:{cfg["port"]}/health'
     for _ in range(1200):
-        if subprocess.run(['systemctl', '--user', 'is-active', '--quiet', cfg['unit']], check=False).returncode:
-            raise RuntimeError('Server exited; run scripts/run.py logs')
+        if IS_WIN:
+            if pid is not None and not _win_pid_alive(pid):
+                raise RuntimeError('Server exited; run: python scripts\\run.py logs')
+        else:
+            if subprocess.run(['systemctl', '--user', 'is-active', '--quiet', cfg['unit']], check=False).returncode:
+                raise RuntimeError('Server exited; run scripts/run.py logs')
         try:
             with urllib.request.urlopen(url, timeout=2) as response:
                 if response.status == 200:
@@ -792,7 +926,7 @@ def wait_ready(cfg):
         except (OSError, TimeoutError, ValueError):
             pass
         time.sleep(1)
-    raise RuntimeError('Readiness timed out; inspect logs (the service is still managed by systemd)')
+    raise RuntimeError('Readiness timed out; inspect logs')
 
 
 def main():
@@ -802,35 +936,85 @@ def main():
     cfg = configuration()
     if args.action == 'command':
         env = environment(cfg, render=False)
-        socket = runtime_dir(cfg) / 'engine.sock'
-        keys = sorted(k for k in env if k.startswith(('DS41_', 'CUFILE_'))) + ['LD_LIBRARY_PATH'] + \
-            (['LD_PRELOAD'] if 'LD_PRELOAD' in env else [])
+        sock = engine_socket(cfg)
+        extra_keys = ['PATH'] if IS_WIN else (['LD_LIBRARY_PATH'] + (['LD_PRELOAD'] if 'LD_PRELOAD' in env else []))
+        keys = sorted(k for k in env if k.startswith(('DS41_', 'CUFILE_'))) + extra_keys
         print(' '.join(f'{k}={shlex.quote(env[k])}' for k in keys))
-        print(shlex.join(command(cfg, socket)))
-        print(shlex.join(api_command(cfg, socket)))
+        print(shlex.join(command(cfg, sock)))
+        print(shlex.join(api_command(cfg, sock)))
     elif args.action == 'paths':
-        # for scripts/build.sh: the configured checkpoint, assets and build directories
+        # for scripts/build.sh and scripts/build_windows.ps1: the configured checkpoint, assets and build directories
         print('\n'.join((cfg['weights'], cfg['assets'], cfg['build'])))
     elif args.action == 'preflight':
         preflight(cfg)
     elif args.action == 'start':
         preflight(cfg)
-        if pageable_host(cfg):
-            mem_props = ['--property=MemoryMax=infinity', '--property=MemorySwapMax=infinity']
+        if IS_WIN:
+            old = _win_read_pid(cfg)
+            if old and _win_pid_alive(old):
+                raise RuntimeError(f'ds41d is already running (PID {old}); run `python scripts\\run.py stop` first')
+            state = runtime_dir(cfg)
+            state.mkdir(parents=True, exist_ok=True)
+            log_path = state / 'serve.log'
+            with log_path.open('ab') as log_f:
+                proc = subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), 'serve'],
+                    stdout=log_f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS,
+                    close_fds=True,
+                )
+            (state / 'serve.pid').write_text(str(proc.pid))
+            print(f'Started background server (PID {proc.pid}); logs: {log_path}', flush=True)
+            wait_ready(cfg, pid=proc.pid)
         else:
-            # The pinned tier plus about 2 GiB of process memory; page cache fills the rest up to the limit.
-            limit = host_gib(cfg) + 12
-            mem_props = [f'--property=MemoryMax={limit}G', '--property=MemorySwapMax=0']
-        subprocess.run(['systemd-run', '--user', '--collect', '--unit', cfg['unit'],
-                        *mem_props,
-                        '--property=KillMode=control-group', '--property=TimeoutStopSec=60',
-                        f'--setenv=CUDA_HOME={cuda_home()}',
-                        '--', sys.executable, str(Path(__file__).resolve()), 'serve'], check=True)
-        wait_ready(cfg)
+            if pageable_host(cfg):
+                mem_props = ['--property=MemoryMax=infinity', '--property=MemorySwapMax=infinity']
+            else:
+                # The pinned tier plus about 2 GiB of process memory; page cache fills the rest up to the limit.
+                limit = host_gib(cfg) + 12
+                mem_props = [f'--property=MemoryMax={limit}G', '--property=MemorySwapMax=0']
+            subprocess.run(['systemd-run', '--user', '--collect', '--unit', cfg['unit'],
+                            *mem_props,
+                            '--property=KillMode=control-group', '--property=TimeoutStopSec=60',
+                            f'--setenv=CUDA_HOME={cuda_home()}',
+                            '--', sys.executable, str(Path(__file__).resolve()), 'serve'], check=True)
+            wait_ready(cfg)
     elif args.action == 'serve':
         serve(cfg)
     elif args.action == 'logs':
-        subprocess.run(['journalctl', '--user', '-u', cfg['unit'], '-n', '100', '--no-pager'], check=True)
+        if IS_WIN:
+            log_path = runtime_dir(cfg) / 'serve.log'
+            if not log_path.exists():
+                print(f'No log file yet at {log_path}')
+            else:
+                lines = log_path.read_text(encoding='utf-8', errors='replace').splitlines()
+                print('\n'.join(lines[-100:]))
+        else:
+            subprocess.run(['journalctl', '--user', '-u', cfg['unit'], '-n', '100', '--no-pager'], check=True)
+    elif args.action == 'stop' and IS_WIN:
+        pid = _win_read_pid(cfg)
+        if not pid or not _win_pid_alive(pid):
+            print('ds41d is not running.')
+            (runtime_dir(cfg) / 'serve.pid').unlink(missing_ok=True)
+        else:
+            subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], check=False)
+            (runtime_dir(cfg) / 'serve.pid').unlink(missing_ok=True)
+            print(f'Stopped ds41d service (PID {pid}).')
+    elif args.action == 'status' and IS_WIN:
+        pid = _win_read_pid(cfg)
+        alive = _win_pid_alive(pid)
+        healthy = False
+        if alive:
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{cfg["port"]}/health', timeout=2) as r:
+                    healthy = r.status == 200
+            except OSError:
+                pass
+        if alive:
+            print(f'running (PID {pid}), health={"ok" if healthy else "loading/unreachable"}, '
+                  f'url=http://127.0.0.1:{cfg["port"]}/v1')
+        else:
+            print('stopped')
     else:
         subprocess.run(['systemctl', '--user', args.action, cfg['unit']], check=False)
 

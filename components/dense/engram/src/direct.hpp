@@ -1,14 +1,175 @@
 #pragma once
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
-#include <linux/io_uring.h>
 #include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <deque>
+#include <unordered_map>
+
+namespace engram {
+using FileHandle = HANDLE;
+inline FileHandle invalid_handle() { return INVALID_HANDLE_VALUE; }
+inline void close_handle(FileHandle h) { if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+inline void winfail(const char* w, DWORD err) {
+ throw std::runtime_error(std::string(w) + ": Win32 error " + std::to_string(err));
+}
+inline std::wstring utf8_to_wide(const std::string& s) {
+ if (s.empty()) return {};
+ int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+ if (n <= 0) return std::wstring(s.begin(), s.end());
+ std::wstring out(size_t(n), L'\0');
+ MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), out.data(), n);
+ return out;
+}
+struct Page { FileHandle fd; uint64_t offset; uint32_t required; };
+struct Run { FileHandle fd; uint64_t offset; uint32_t required; uint32_t slot; uint32_t len; };
+inline std::vector<Run> runs_of(const std::vector<Page>& pages, unsigned max_pages) {
+ std::vector<Run> out; out.reserve(pages.size());
+ for (size_t i = 0; i < pages.size(); ++i) {
+  const auto& p = pages[i];
+  if (!out.empty()) {
+   auto& r = out.back();
+   if (r.fd == p.fd && r.offset + r.len == p.offset && r.slot + r.len / 4096 == i && r.len / 4096 < max_pages && r.required == r.len) {
+    r.len += 4096; r.required += p.required; continue;
+   }
+  }
+  out.push_back({p.fd, p.offset, p.required, uint32_t(i), 4096});
+ }
+ return out;
+}
+class Ring {
+ HANDLE iocp_ = nullptr;
+ unsigned depth_ = 0;
+ std::unordered_map<HANDLE, HANDLE> local_;
+ HANDLE local_handle(HANDLE src) {
+  auto it = local_.find(src);
+  if (it != local_.end()) return it->second;
+  HANDLE h = ReOpenFile(
+      src, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS);
+  if (h == INVALID_HANDLE_VALUE) winfail("ReOpenFile Engram NO_BUFFERING", GetLastError());
+  if (!CreateIoCompletionPort(h, iocp_, 0, 0)) {
+   DWORD err = GetLastError();
+   CloseHandle(h);
+   winfail("CreateIoCompletionPort Engram attach", err);
+  }
+  SetFileCompletionNotificationModes(h, FILE_SKIP_SET_EVENT_ON_HANDLE);
+  local_.emplace(src, h);
+  return h;
+ }
+ void cleanup() {
+  for (auto& [_, h] : local_) { if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+  local_.clear();
+  if (iocp_) { CloseHandle(iocp_); iocp_ = nullptr; }
+ }
+public:
+ explicit Ring(unsigned depth) : depth_(depth ? depth : 1) {
+  iocp_ = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
+  if (!iocp_) winfail("CreateIoCompletionPort Engram", GetLastError());
+ }
+ ~Ring() { cleanup(); }
+ Ring(const Ring&) = delete;
+ void read(const std::vector<Page>& pages, void* data, unsigned qd) {
+  std::vector<Run> work; work.reserve(pages.size());
+  for (size_t i = 0; i < pages.size(); ++i) work.push_back({pages[i].fd, pages[i].offset, pages[i].required, uint32_t(i), 4096});
+  read(work, data, qd);
+ }
+ void read(const std::vector<Run>& work, void* data, unsigned qd) {
+  if (work.empty()) return;
+  const unsigned cap = std::max(1u, qd ? qd : depth_);
+  struct Op { OVERLAPPED ov{}; size_t idx = 0; unsigned slot = 0; HANDLE h = nullptr; };
+  static_assert(offsetof(Op, ov) == 0, "OVERLAPPED must be first member");
+  std::vector<Op> ops(cap);
+  std::deque<unsigned> free_ops;
+  for (unsigned s = 0; s < cap; ++s) free_ops.push_back(s);
+  std::vector<OVERLAPPED_ENTRY> entries(std::min(cap, 64u));
+  size_t next = 0, submitted = 0, done = 0;
+  DWORD error = 0;
+  while (done < work.size()) {
+   while (!error && next < work.size() && !free_ops.empty()) {
+    unsigned slot = free_ops.front(); free_ops.pop_front();
+    const auto& w = work[next];
+    HANDLE lh = local_handle(w.fd);
+    auto& op = ops[slot];
+    std::memset(&op.ov, 0, sizeof(op.ov));
+    op.ov.Offset = static_cast<DWORD>(w.offset & 0xFFFFFFFFULL);
+    op.ov.OffsetHigh = static_cast<DWORD>(w.offset >> 32);
+    op.idx = next;
+    op.slot = slot;
+    op.h = lh;
+    void* dst = static_cast<char*>(data) + size_t(w.slot) * 4096;
+    BOOL r = ReadFile(lh, dst, w.len, nullptr, &op.ov);
+    if (!r) {
+     DWORD err = GetLastError();
+     if (err == ERROR_IO_PENDING) {
+      ++submitted;
+     } else if (err == ERROR_HANDLE_EOF && w.required == 0) {
+      free_ops.push_back(slot);
+      ++submitted;
+      ++done;
+     } else {
+      free_ops.push_back(slot);
+      error = err;
+      break;
+     }
+    } else {
+     ++submitted;
+    }
+    ++next;
+   }
+   if (done == submitted) break;
+   ULONG removed = 0;
+   if (!GetQueuedCompletionStatusEx(iocp_, entries.data(), ULONG(entries.size()), &removed, INFINITE, FALSE)) {
+    winfail("GetQueuedCompletionStatusEx Engram", GetLastError());
+   }
+   for (ULONG k = 0; k < removed; ++k) {
+    auto* op = reinterpret_cast<Op*>(entries[k].lpOverlapped);
+    const size_t idx = op->idx;
+    const unsigned slot = op->slot;
+    HANDLE lh = op->h;
+    if (idx >= work.size()) throw std::runtime_error("bad IOCP op index");
+    DWORD transferred = 0;
+    BOOL ro = GetOverlappedResult(lh, &op->ov, &transferred, FALSE);
+    free_ops.push_back(slot);
+    if (ro) {
+     if (transferred < work[idx].required || transferred > work[idx].len) {
+      if (!error) error = ERROR_READ_FAULT;
+     }
+    } else {
+     DWORD err = GetLastError();
+     if (!(err == ERROR_HANDLE_EOF && work[idx].required == 0) && !error) error = err;
+    }
+    ++done;
+   }
+  }
+  if (error) winfail("NO_BUFFERING read (no fallback)", error);
+  if (done != work.size()) throw std::runtime_error("incomplete direct batch");
+ }
+};
+} // namespace engram
+
+#else
+#include <linux/io_uring.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#include <vector>
 namespace engram {
+using FileHandle = int;
+inline FileHandle invalid_handle() { return -1; }
+inline void close_handle(FileHandle fd) { if (fd >= 0) close(fd); }
 inline void sysfail(const char* w){throw std::runtime_error(std::string(w)+": "+strerror(errno));}
 struct Page { int fd; uint64_t offset; uint32_t required; };
 // s0ma change 118: one read of `len` bytes (whole 4 KiB pages) at `offset` into stage page `slot` onwards; `required`
@@ -64,3 +225,4 @@ class Ring {
  }
 };
 }
+#endif

@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import select
+import signal
 import socket
 import subprocess
 import struct
@@ -11,22 +12,49 @@ import tempfile
 import time
 
 binary = sys.argv[1]
+use_tcp = sys.platform == "win32" or os.environ.get("DS41_TEST_TCP") == "1"
+
+
+def pick_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 with tempfile.TemporaryDirectory(prefix="ds41-socket-") as tmp:
     root = Path(tmp)
+    port = pick_free_port() if use_tcp else 0
     path = root / "backend.sock"
+    endpoint = f"tcp://127.0.0.1:{port}" if use_tcp else str(path)
     fixture = root / "test.json"
     fixture_rows = [[0, 3, 1, -20]+[-1000]*508,
                     [0, 4, 2, -20]+[-1000]*508,
                     [1, 6, 0, -20]+[-1000]*508]
     fixture.write_text(json.dumps({"schema": "ds41-replay-test-v1", "eos": 3,
                                    "logits": fixture_rows, "delay_ms": 5}))
-    process = subprocess.Popen([binary, "serve", "--socket", str(path), "--replay-test", str(fixture), "--prefix-cache"],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    popen_kw = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+    if sys.platform == "win32":
+        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    process = subprocess.Popen([binary, "serve", "--socket", endpoint, "--replay-test", str(fixture), "--prefix-cache"],
+                               **popen_kw)
+
     def connect():
+        if use_tcp:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(5)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.connect(("127.0.0.1", port))
+            return sock
         sock = socket.socket(socket.AF_UNIX)
         sock.settimeout(5)
         sock.connect(str(path))
         return sock
+
+    def graceful_stop(proc):
+        if sys.platform == "win32":
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            proc.terminate()
 
     def request(obj):
         sock = connect()
@@ -43,10 +71,20 @@ with tempfile.TemporaryDirectory(prefix="ds41-socket-") as tmp:
 
     try:
         deadline = time.monotonic() + 5
-        while not path.exists():
-            assert time.monotonic() < deadline, process.poll()
-            time.sleep(.01)
-        assert path.stat().st_mode & 0o777 == 0o600
+        if use_tcp:
+            while True:
+                try:
+                    probe = connect()
+                    probe.close()
+                    break
+                except OSError:
+                    assert time.monotonic() < deadline, process.poll()
+                    time.sleep(.01)
+        else:
+            while not path.exists():
+                assert time.monotonic() < deadline, process.poll()
+                time.sleep(.01)
+            assert path.stat().st_mode & 0o777 == 0o600
         submit = {"op": "submit", "request_id": "test", "token_ids": [0, 1],
                   "sampling": {"temperature": 0, "max_tokens": 4, "logprobs": 2, "seed": 42}}
         events = request(submit)
@@ -154,14 +192,14 @@ with tempfile.TemporaryDirectory(prefix="ds41-socket-") as tmp:
         assert time.monotonic()-started<3.5
         control_file.close();control.close();blocked_file.close();blocked.close()
         # Existing socket ownership must be preserved.
-        other = subprocess.run([binary, "serve", "--socket", str(path), "--replay-test", str(fixture)], capture_output=True)
-        assert other.returncode == 1 and path.exists()
+        other = subprocess.run([binary, "serve", "--socket", endpoint, "--replay-test", str(fixture)], capture_output=True)
+        assert other.returncode == 1 and (use_tcp or path.exists())
         assert request(submit)[-1]["finish_reason"] == "length"
         # A writable active stream gets a final cancelled event on shutdown.
         reader=connect(); reader.sendall((json.dumps(dict(submit,request_id="shutdown",sampling={"max_tokens":1000}))+"\n").encode())
         read_file=reader.makefile("rb")
         assert json.loads(read_file.readline())["type"]=="token"
-        process.terminate()
+        graceful_stop(process)
         terminal=[json.loads(line) for line in read_file]
         assert terminal[-1]["type"]=="finish" and terminal[-1]["finish_reason"]=="cancelled",terminal
         assert sum(x["type"]=="finish" for x in terminal)==1
@@ -170,4 +208,5 @@ with tempfile.TemporaryDirectory(prefix="ds41-socket-") as tmp:
     finally:
         process.terminate()
         process.communicate(timeout=10)
-        assert not path.exists()
+        if not use_tcp:
+            assert not path.exists()

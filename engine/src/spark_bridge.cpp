@@ -15,7 +15,11 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 #ifdef DS41_SPARK_POLICY_V2
 #include "ds41/spark_policy.h"
@@ -155,7 +159,11 @@ class SparkTarget final : public Forward, public DraftProvider {
     const char *dir = std::getenv("DS41_DRAFT_CAPTURE");
     if (!dir || !*dir) return std::unique_ptr<DraftCapture>();
     auto c = std::make_unique<DraftCapture>();
+#ifdef _WIN32
+    const std::string base = std::string(dir) + "/draft-" + std::to_string(_getpid());
+#else
     const std::string base = std::string(dir) + "/draft-" + std::to_string(::getpid());
+#endif
     c->meta = std::fopen((base + ".jsonl").c_str(), "w");
     c->hidden = std::fopen((base + ".hd").c_str(), "wb");
     if (!c->meta || !c->hidden) throw std::runtime_error("DS41_DRAFT_CAPTURE: cannot write in " + std::string(dir));
@@ -361,7 +369,11 @@ class SparkTarget final : public Forward, public DraftProvider {
       const uint64_t a = t.at("data_offsets").at(0).get<uint64_t>(), b = t.at("data_offsets").at(1).get<uint64_t>();
       if (b - a != elements * (dtype == DS41_SPARK_F32 ? 4 : 2)) throw std::runtime_error("DS41_SPARK_PATCH: " + name + " size");
       host.resize(b - a);
+#ifdef _WIN32
+      if (_fseeki64(f, int64_t(8 + n + a), SEEK_SET) || std::fread(host.data(), 1, b - a, f) != b - a)
+#else
       if (std::fseek(f, long(8 + n + a), SEEK_SET) || std::fread(host.data(), 1, b - a, f) != b - a)
+#endif
         throw std::runtime_error("DS41_SPARK_PATCH: short read of " + name);
       PatchTensor p;
       p.dtype = dtype;

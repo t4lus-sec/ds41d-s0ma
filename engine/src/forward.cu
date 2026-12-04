@@ -36,8 +36,20 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <cublas_v2.h>
 #if __has_include(<cuda_profiler_api.h>)
 #include <cuda_profiler_api.h>
@@ -48,8 +60,6 @@ extern "C" cudaError_t cudaProfilerStop(void);
 #include <filesystem>
 #include <sstream>
 #include <fstream>
-#include <fcntl.h>
-#include <unistd.h>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -114,8 +124,40 @@ double clock_ms() {
 // s0ma change 48: without a test hook, each checkpoint prints the VRAM in use and its change since the last one
 // ("vram ledger: LABEL used MiB (+delta)"), so every load stage's share of the card is measured, not estimated.
 // DS41_VRAM_LEDGER=0 turns the lines off.
+#ifdef _WIN32
+std::wstring utf8_to_wide(const std::string &s) {
+  if (s.empty()) return {};
+  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+  if (n <= 0) return std::wstring(s.begin(), s.end());
+  std::wstring out(size_t(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), out.data(), n);
+  return out;
+}
+bool stat_size_mtime_ns(const std::string &path, uint64_t &size, uint64_t &mtime_ns) {
+  WIN32_FILE_ATTRIBUTE_DATA fa{};
+  if (!GetFileAttributesExW(utf8_to_wide(path).c_str(), GetFileExInfoStandard, &fa))
+    return false;
+  size = (uint64_t(fa.nFileSizeHigh) << 32) | uint64_t(fa.nFileSizeLow);
+  uint64_t ft = (uint64_t(fa.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(fa.ftLastWriteTime.dwLowDateTime);
+  constexpr uint64_t kWinEpochDiff = 116444736000000000ULL;
+  mtime_ns = ft >= kWinEpochDiff ? (ft - kWinEpochDiff) * 100ULL : 0ULL;
+  return true;
+}
+#else
+bool stat_size_mtime_ns(const std::string &path, uint64_t &size, uint64_t &mtime_ns) {
+  struct stat st {};
+  if (::stat(path.c_str(), &st)) return false;
+  size = uint64_t(st.st_size);
+  mtime_ns = uint64_t(st.st_mtim.tv_sec) * 1000000000ull + uint64_t(st.st_mtim.tv_nsec);
+  return true;
+}
+#endif
 void vram_checkpoint(const char *label) {
+#ifdef _WIN32
+  auto f = reinterpret_cast<void (*)(const char *)>(GetProcAddress(GetModuleHandleA(nullptr), "ds41_vram_checkpoint"));
+#else
   auto f=reinterpret_cast<void(*)(const char*)>(dlsym(RTLD_DEFAULT,"ds41_vram_checkpoint"));
+#endif
   if (f) { f(label); return; }
   static const bool on = [] { const char *v = std::getenv("DS41_VRAM_LEDGER"); return !v || std::string(v) != "0"; }();
   if (!on) return;
@@ -677,8 +719,11 @@ class Native final : public Forward, public hotpath::GateEvidence {
     std::normal_distribution<float> nd(0.f, 1.f);
     int tested = 0;
     std::vector<std::string> inexact;
-    for (auto &[shape, ptr] : shapes) {
-      auto [n, k, f32] = shape;
+    for (auto &kv : shapes) {
+      const auto &shape = kv.first;
+      auto ptr = kv.second;
+      const int n = std::get<0>(shape), k = std::get<1>(shape);
+      const bool f32 = std::get<2>(shape);
       const size_t el = f32 ? 4 : 2;
       Device x(size_t(8) * k * el), y1(size_t(8) * n * el), y2(size_t(8) * n * el);
       std::vector<char> host(size_t(8) * k * el);
@@ -1075,9 +1120,15 @@ public:
     }
     if (!c.fused_head_library.empty()) {
       // Spark drafts with its compact BF16 head over this same native matrix (head_kind 1).
+#ifdef _WIN32
+      fused_head_handle = reinterpret_cast<void *>(LoadLibraryA(c.fused_head_library.c_str()));
+      if (!fused_head_handle) throw std::runtime_error("fused head LoadLibrary failed (" + std::to_string(GetLastError()) + "): " + c.fused_head_library);
+      fused_head = reinterpret_cast<FusedHead>(GetProcAddress(reinterpret_cast<HMODULE>(fused_head_handle), "ds41_fuse_head_decode"));
+#else
       fused_head_handle = dlopen(c.fused_head_library.c_str(), RTLD_NOW | RTLD_LOCAL);
       if (!fused_head_handle) throw std::runtime_error(std::string("fused head: ") + dlerror());
       fused_head = reinterpret_cast<FusedHead>(dlsym(fused_head_handle, "ds41_fuse_head_decode"));
+#endif
       if (!fused_head) throw std::runtime_error("fused head: missing ds41_fuse_head_decode");
     }
     // s0ma change 141: DS41_LOOKAHEAD=0 turns the lookahead off (its router GEMVs, copies and prefetch), for an A/B
@@ -1715,7 +1766,9 @@ public:
         if (s->windows[i].size() != windows[i].bytes) throw std::invalid_argument("load_conversation: ring size");
         CK(cudaMemcpyAsync(windows[i].p, s->windows[i].data(), windows[i].bytes, cudaMemcpyHostToDevice, stream));
       }
-      for (auto &[l, g] : globals) {
+      for (auto &kv : globals) {
+        const int l = kv.first;
+        auto &g = kv.second;
         const auto &r = s->globals.at(l);
         if (r[0].size() != g->raw_kv.bytes || r[1].size() != g->raw_score.bytes ||
             r[2].size() > g->kv.bytes || r[3].size() > g->key.bytes)
@@ -1860,7 +1913,9 @@ public:
     try {
       for (size_t i = 0; i < windows.size(); ++i)
         hotpath::swap_bytes(windows[i].p, S.windows[i].p, windows[i].bytes, stream);
-      for (auto &[l, g] : globals) {
+      for (auto &kv : globals) {
+        const int l = kv.first;
+        auto &g = kv.second;
         auto &p = *S.globals.at(l);
         // entries past both frontiers are written before they are read: only the committed ones move
         auto entries = [&](int64_t c) { return std::min<int64_t>(p.capacity, (c + g->ratio - 1) / g->ratio); };
@@ -2932,10 +2987,12 @@ private:
       }
       dense_woa.insert(woa.substr(0, woa.size() - 5));   // "layers.L.attn"
     }
+#ifndef _WIN32
     {   // s0ma change 54: Sero's dense records are on the GPU now; drop their page cache before the RAM tier is pinned
       const int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
       if (fd >= 0) { posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ::close(fd); }
     }
+#endif
     if (table.empty()) {
       std::cerr << "DS41_SERO_DENSE: none of the " << meta.at("tensors").size() << " tensors matched; native FP8 kept\n";
       return;
@@ -3982,10 +4039,9 @@ private:
           receipt[key].at("bytes").get<uint64_t>() != FB ||
           receipt[key].at("sha256").get<std::string>().size() != 64 || !receipt[key].contains("mtime_ns"))
         throw std::runtime_error("EXL3 bank has no matching verified receipt: " + path);
-      struct stat st {};
-      if (::stat(path.c_str(), &st) || uint64_t(st.st_size) != FB ||
-          uint64_t(st.st_mtim.tv_sec) * 1000000000ull + uint64_t(st.st_mtim.tv_nsec) !=
-              receipt[key].at("mtime_ns").get<uint64_t>())
+      uint64_t fsize = 0, fmtime = 0;
+      if (!stat_size_mtime_ns(path, fsize, fmtime) || fsize != FB ||
+          fmtime != receipt[key].at("mtime_ns").get<uint64_t>())
         throw std::runtime_error("EXL3 bank changed since its receipt was verified: " + path);
     }
   }
@@ -4026,9 +4082,9 @@ private:
           receipt[key].at("file").get<std::string>() != name || receipt[key].at("bytes").get<uint64_t>() != 128 * REC ||
           receipt[key].at("bits").get<int>() != bits || receipt[key].at("sha256").get<std::string>().size() != 64)
         throw std::runtime_error("DS41_MTP_EXL3: no matching receipt for " + path);
-      struct stat st {};
-      if (::stat(path.c_str(), &st) || uint64_t(st.st_size) != 128 * REC ||
-          uint64_t(st.st_mtim.tv_sec) * 1000000000ull + uint64_t(st.st_mtim.tv_nsec) != receipt[key].at("mtime_ns").get<uint64_t>())
+      uint64_t fsize = 0, fmtime = 0;
+      if (!stat_size_mtime_ns(path, fsize, fmtime) || fsize != 128 * REC ||
+          fmtime != receipt[key].at("mtime_ns").get<uint64_t>())
         throw std::runtime_error("DS41_MTP_EXL3: bank changed since its receipt was written: " + path);
     }
     mtp_bits = bits;
@@ -4049,10 +4105,23 @@ private:
     ds41::Placement place;
     for (auto &r : mtp) place.vram_pins.push_back(r.id);
     struct Saved { std::vector<std::pair<std::string, std::string>> v;
-      ~Saved() { for (auto &[k, x] : v) setenv(k.c_str(), x.c_str(), 1); } } saved;
+      ~Saved() { for (auto &[k, x] : v) {
+#ifdef _WIN32
+        _putenv_s(k.c_str(), x.c_str());
+#else
+        setenv(k.c_str(), x.c_str(), 1);
+#endif
+      } } } saved;
     for (const char *name : {"DS41_MOE_DEMOTE", "DS41_MOE_DEMOTE_EAGER", "DS41_MOE_DRIFT_0_50",
                              "DS41_MOE_GDS", "DS41_MOE_POLICY_AUDIT"})
-      if (const char *value = std::getenv(name)) { saved.v.emplace_back(name, value); unsetenv(name); }
+      if (const char *value = std::getenv(name)) {
+        saved.v.emplace_back(name, value);
+#ifdef _WIN32
+        _putenv_s(name, "");
+#else
+        unsetenv(name);
+#endif
+      }
     ds41::OffloadStore::Config mc;
     mc.slots = mtp.size();
     mc.staging_slots = 8;
@@ -4078,6 +4147,22 @@ private:
         throw std::runtime_error("DS41_SPARK_COLD: a drafter record must be one bank extent");
       const auto &x = r.extents[0];
       char *host = static_cast<char *>(spark_cold_host) + at;
+#ifdef _WIN32
+      HANDLE h = CreateFileW(utf8_to_wide(x.path).c_str(), GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("DS41_SPARK_COLD: open " + x.path);
+      LARGE_INTEGER li{};
+      li.QuadPart = LONGLONG(x.file_offset);
+      if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) { CloseHandle(h); throw std::runtime_error("DS41_SPARK_COLD: seek " + x.path); }
+      size_t done = 0;
+      while (done < r.bytes) {
+        DWORD chunk = DWORD(std::min<size_t>(r.bytes - done, 64u << 20)), got = 0;
+        if (!ReadFile(h, host + done, chunk, &got, nullptr) || !got) { CloseHandle(h); throw std::runtime_error("DS41_SPARK_COLD: short read " + x.path); }
+        done += got;
+      }
+      CloseHandle(h);
+#else
       const int fd = ::open(x.path.c_str(), O_RDONLY | O_CLOEXEC);
       if (fd < 0) throw std::runtime_error("DS41_SPARK_COLD: open " + x.path);
       size_t done = 0;
@@ -4087,6 +4172,7 @@ private:
         done += size_t(n);
       }
       ::close(fd);
+#endif
       const auto *b = reinterpret_cast<const uint8_t *>(dev + at);
       const ds41::DeviceExpert e{b + r.gate.offset, b + r.gate_scale.offset, b + r.up.offset, b + r.up_scale.offset,
                                  b + r.down.offset, b + r.down_scale.offset, nullptr, 0, -1};

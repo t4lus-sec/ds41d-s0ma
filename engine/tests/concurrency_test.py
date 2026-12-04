@@ -13,7 +13,29 @@ import time
 from pathlib import Path
 
 binary = sys.argv[1]
+use_tcp = sys.platform == "win32" or os.environ.get("DS41_TEST_TCP") == "1"
 V = 64
+
+
+def pick_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def connect(endpoint, timeout=30):
+    ep = str(endpoint)
+    if ep.startswith("tcp://"):
+        host, port = ep[6:].rsplit(":", 1)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.connect((host, int(port)))
+        return sock
+    sock = socket.socket(socket.AF_UNIX)
+    sock.settimeout(timeout)
+    sock.connect(ep)
+    return sock
 
 
 def rows():
@@ -27,23 +49,31 @@ def rows():
 
 
 def start(tmp, slots, delay=3, decline=False, name="", args=(), **extra):
-    path = Path(tmp) / f"s{slots}{'d' if decline else ''}{name}.sock"
+    path = f"tcp://127.0.0.1:{pick_free_port()}" if use_tcp else Path(tmp) / f"s{slots}{'d' if decline else ''}{name}.sock"
     fixture = Path(tmp) / f"f{slots}{'d' if decline else ''}{name}.json"
     fixture.write_text(json.dumps({"schema": "ds41-replay-test-v1", "eos": 0, "logits": rows(),
                                    "delay_ms": delay, "live_slots": slots, "decline_multi": decline, **extra}))
     proc = subprocess.Popen([binary, "serve", "--socket", str(path), "--replay-test", str(fixture), "--prefix-cache", *args],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     deadline = time.monotonic() + 5
-    while not path.exists():
-        assert time.monotonic() < deadline, proc.poll()
-        time.sleep(.01)
+    if use_tcp:
+        while True:
+            try:
+                s = connect(path, timeout=1)
+                s.close()
+                break
+            except OSError:
+                assert time.monotonic() < deadline, proc.poll()
+                time.sleep(.01)
+    else:
+        while not path.exists():
+            assert time.monotonic() < deadline, proc.poll()
+            time.sleep(.01)
     return proc, path
 
 
 def request(path, obj, out=None, hold=None):
-    sock = socket.socket(socket.AF_UNIX)
-    sock.settimeout(30)
-    sock.connect(str(path))
+    sock = connect(path, timeout=30)
     sock.sendall((json.dumps(obj) + "\n").encode())
     events = []
     for line in sock.makefile("rb"):
@@ -61,9 +91,7 @@ def request(path, obj, out=None, hold=None):
 
 
 def control(path, obj):
-    sock = socket.socket(socket.AF_UNIX)
-    sock.settimeout(30)
-    sock.connect(str(path))
+    sock = connect(path, timeout=30)
     sock.sendall((json.dumps(obj) + "\n").encode())
     line = sock.makefile("rb").readline()
     sock.close()
@@ -191,7 +219,7 @@ with tempfile.TemporaryDirectory(prefix="ds41-conc-") as tmp:
         out = {}
         tr = threading.Thread(target=request, args=(path, submit("R", "cr", 60, [5] * 3), out))
         tr.start(); time.sleep(0.03)
-        sock = socket.socket(socket.AF_UNIX); sock.connect(str(path))
+        sock = connect(path)
         sock.sendall((json.dumps(submit("P", "cp", 5, [6] * 200)) + "\n").encode())
         time.sleep(0.3); sock.close()
         tr.join(60)

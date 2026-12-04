@@ -1,6 +1,16 @@
 #include "ds41/engram_async.hpp"
 #include "ds41/engram.h"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -25,6 +35,13 @@ struct EngramAsync::Impl {
   decltype(&ds41_engram_get_stats) stats;
   decltype(&ds41_engram_error) error;
   template <class T> T symbol(const char *name) {
+#ifdef _WIN32
+    auto p = GetProcAddress(reinterpret_cast<HMODULE>(library), name);
+    if (!p)
+      throw std::runtime_error(std::string("Engram symbol ") + name + ": Win32 error " +
+                               std::to_string(GetLastError()));
+    return reinterpret_cast<T>(p);
+#else
     dlerror();
     auto p = dlsym(library, name);
     const char *e = dlerror();
@@ -32,11 +49,18 @@ struct EngramAsync::Impl {
       throw std::runtime_error(std::string("Engram symbol ") + name + ": " +
                                (e ? e : "null"));
     return reinterpret_cast<T>(p);
+#endif
   }
   explicit Impl(const std::string &path) {
+#ifdef _WIN32
+    library = reinterpret_cast<void *>(LoadLibraryA(path.c_str()));
+    if (!library)
+      throw std::runtime_error("Engram LoadLibrary failed (" + std::to_string(GetLastError()) + "): " + path);
+#else
     library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!library)
       throw std::runtime_error(std::string("Engram dlopen: ") + dlerror());
+#endif
     try {
 #define SYMBOL(name) name = symbol<decltype(name)>("ds41_engram_" #name)
       SYMBOL(open);
@@ -50,7 +74,11 @@ struct EngramAsync::Impl {
       SYMBOL(error);
 #undef SYMBOL
     } catch (...) {
+#ifdef _WIN32
+      FreeLibrary(reinterpret_cast<HMODULE>(library));
+#else
       dlclose(library);
+#endif
       library = nullptr;
       throw;
     }
@@ -58,8 +86,13 @@ struct EngramAsync::Impl {
   ~Impl() {
     if (store)
       close(store);
-    if (library)
+    if (library) {
+#ifdef _WIN32
+      FreeLibrary(reinterpret_cast<HMODULE>(library));
+#else
       dlclose(library);
+#endif
+    }
   }
   void check(int rc) const {
     if (rc)

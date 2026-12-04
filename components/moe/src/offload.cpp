@@ -1,5 +1,15 @@
 #include "ds41/offload.hpp"
 #include "ds41/gds_reader.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <intrin.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -123,10 +133,17 @@ struct OffloadStore::Impl {
         return uint64_t(g*double(1ULL<<30));
     }
     static uint64_t mem_available_bytes() {
+#ifdef _WIN32
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) return static_cast<uint64_t>(ms.ullAvailPhys);
+        return UINT64_MAX;
+#else
         std::ifstream f("/proc/meminfo");
         std::string key;uint64_t val=0;std::string unit;
         while(f>>key>>val>>unit)if(key=="MemAvailable:")return val*1024ULL;
         return UINT64_MAX;
+#endif
     }
     bool activate_chunk(size_t idx) {
         auto& ch=host_chunks[idx];
@@ -305,7 +322,9 @@ struct OffloadStore::Impl {
     std::atomic<size_t> queued_size{0};   // demand + speculative tasks queued, stored under mutex at every change
     void mirror_queued(){size_t n=demand.size();for(const auto& q:speculative)n+=q.size();queued_size.store(n,std::memory_order_release);}
     static void cpu_relax(){
-#if defined(__x86_64__) || defined(__i386__)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+        _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
         __builtin_ia32_pause();
 #endif
     }

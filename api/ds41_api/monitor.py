@@ -15,10 +15,12 @@ included, with the stats object ds41d sends with every finish.
 """
 
 import asyncio
+import ctypes
 import hashlib
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -181,15 +183,34 @@ class Monitor:
                 except (OSError, subprocess.SubprocessError):
                     pass
             try:
-                mem = {}
-                with open("/proc/meminfo") as fh:
-                    for line in fh:
-                        k, _, rest = line.partition(":")
-                        if k in ("MemTotal", "MemAvailable"):
-                            mem[k] = int(rest.split()[0]) * 1024
-                sample["host_total"] = mem.get("MemTotal")
-                sample["host_available"] = mem.get("MemAvailable")
-                sample["load1"] = os.getloadavg()[0]
+                if sys.platform == "win32":
+                    class _MemStatus(ctypes.Structure):
+                        _fields_ = [
+                            ("dwLength", ctypes.c_ulong),
+                            ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong),
+                            ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                        ]
+                    ms = _MemStatus()
+                    ms.dwLength = ctypes.sizeof(_MemStatus)
+                    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                        sample["host_total"] = int(ms.ullTotalPhys)
+                        sample["host_available"] = int(ms.ullAvailPhys)
+                else:
+                    mem = {}
+                    with open("/proc/meminfo") as fh:
+                        for line in fh:
+                            k, _, rest = line.partition(":")
+                            if k in ("MemTotal", "MemAvailable"):
+                                mem[k] = int(rest.split()[0]) * 1024
+                    sample["host_total"] = mem.get("MemTotal")
+                    sample["host_available"] = mem.get("MemAvailable")
+                    sample["load1"] = os.getloadavg()[0]
             except OSError:
                 pass
             with self.lock:

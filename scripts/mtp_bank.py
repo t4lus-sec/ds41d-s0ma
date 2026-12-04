@@ -152,8 +152,8 @@ def manifest(out, bits):
             eid = 15360 + (layer - 40) * 128 + e
             lines.append('R %d %d %d %d %d %d %d %d %d %d %d %d %d %d' % (
                 eid, rec, *v['gate'], *v['gate_scale'], *v['up'], *v['up_scale'], *v['down'], *v['down_scale']))
-            lines.append('E %d "%s" %d %d 0 %d %d' % (eid, path, e * rec, rec, rec, 128 * rec))
-    (out / 'records-mtp.tsv').write_text('\n'.join(lines) + '\n')
+            lines.append('E %d %s %d %d 0 %d %d' % (eid, json.dumps(str(path)), e * rec, rec, rec, 128 * rec))
+    (out / 'records-mtp.tsv').write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
 
 
 def quantize(out, weights, bits, device, limit):

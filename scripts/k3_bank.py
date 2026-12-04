@@ -206,13 +206,47 @@ def expert_record(repo, layer, e):
     return bytes(record)
 
 
+O_BINARY = getattr(os, 'O_BINARY', 0)
+
+
+def pwrite_all(fd, data, offset, lock=None):
+    """Positioned write that works on both POSIX (os.pwrite) and Windows (lock + lseek + write)."""
+    mv = memoryview(data)
+    if hasattr(os, 'pwrite'):
+        pos = 0
+        while pos < len(mv):
+            n = os.pwrite(fd, mv[pos:], offset + pos)
+            if n <= 0:
+                raise OSError('short pwrite')
+            pos += n
+        return
+    if lock is not None:
+        with lock:
+            os.lseek(fd, offset, os.SEEK_SET)
+            pos = 0
+            while pos < len(mv):
+                n = os.write(fd, mv[pos:])
+                if n <= 0:
+                    raise OSError('short write')
+                pos += n
+    else:
+        os.lseek(fd, offset, os.SEEK_SET)
+        pos = 0
+        while pos < len(mv):
+            n = os.write(fd, mv[pos:])
+            if n <= 0:
+                raise OSError('short write')
+            pos += n
+
+
 def file_sha256(path):
     digest = hashlib.sha256()
-    fd = os.open(path, os.O_RDONLY)
+    fd = os.open(path, os.O_RDONLY | O_BINARY)
     try:
         while chunk := os.read(fd, 64 << 20):
             digest.update(chunk)
-        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        if hasattr(os, 'posix_fadvise'):
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
     finally:
         os.close(fd)
     return digest.hexdigest()
@@ -257,8 +291,8 @@ def manifest(out):
             eid = layer * 384 + e
             lines.append('R %d %d %d %d %d %d %d %d %d %d %d %d %d %d' % (
                 eid, REC, *v['gate'], *v['gate_scale'], *v['up'], *v['up_scale'], *v['down'], *v['down_scale']))
-            lines.append('E %d "%s" %d %d 0 %d %d' % (eid, path, e * REC, REC, REC, 384 * REC))
-    (out / 'records-k3.tsv').write_text('\n'.join(lines) + '\n')
+            lines.append('E %d %s %d %d 0 %d %d' % (eid, json.dumps(str(path)), e * REC, REC, REC, 384 * REC))
+    (out / 'records-k3.tsv').write_text('\n'.join(lines) + '\n', encoding='utf-8', newline='\n')
 
 
 def fetch(out, layers, threads):
@@ -270,12 +304,13 @@ def fetch(out, layers, threads):
         s = source(layer)
         repo = repos.get(s['repo']) or repos.setdefault(s['repo'], Repo(s['repo'], s['revision']))
         path, tmp = out / f'bank-{layer:02d}.bin', out / f'bank-{layer:02d}.partial'
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY, 0o644)
+        wlock = threading.Lock()
         try:
             os.ftruncate(fd, 384 * REC)
 
             def one(e):
-                os.pwrite(fd, expert_record(repo, layer, e), e * REC)
+                pwrite_all(fd, expert_record(repo, layer, e), e * REC, wlock)
             with ThreadPoolExecutor(threads) as pool:
                 list(pool.map(one, range(384)))
             os.fsync(fd)

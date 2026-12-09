@@ -112,7 +112,7 @@ void parallel_probabilities(const float *x, double *p, size_t n, double t) {
 // whole vocabulary is sorted, as the reference does. The exp and the divisions run on the pool, elementwise.
 void parallel_top_p(const float *x, double *p, size_t n, double t, double top) {
   parallel_probabilities(x, p, n, t);
-  constexpr int BINS = 1100;   // bin b: probabilities in [2^-b, 2^(1-b)); the last bin also holds anything smaller
+  static constexpr int BINS = 1100;   // bin b: probabilities in [2^-b, 2^(1-b)); the last bin also holds anything smaller
   auto &pool = VocabPool::get();
   const size_t parts = pool.parts();
   thread_local std::vector<double> bin_mass;

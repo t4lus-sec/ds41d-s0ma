@@ -167,6 +167,7 @@ def configuration():
         raise ValueError('unit must contain only letters, digits, underscores or hyphens')
     if not isinstance(cfg['port'], int) or not 1024 <= cfg['port'] <= 65535:
         raise ValueError('port must be an unprivileged port number')
+    cfg['host'] = str(cfg.get('host', '127.0.0.1')).strip() or '127.0.0.1'
     if cfg['host_gib'] != 'auto' and not (isinstance(cfg['host_gib'], int) and MIN_HOST_GIB <= cfg['host_gib']):
         raise ValueError(f'host_gib must be "auto" or an integer of at least {MIN_HOST_GIB}')
     if cfg['gds'] not in ('auto', True, False):
@@ -707,13 +708,26 @@ def probes(cfg):
 
 def api_command(cfg, socket):
     venv_py = ROOT / ('.venv/Scripts/python.exe' if IS_WIN else '.venv/bin/python')
-    return [str(venv_py), '-m', 'ds41_api.server', '--backend', 'socket', '--socket', str(socket),
+    host = cfg.get('host', '127.0.0.1')
+    argv = [str(venv_py), '-m', 'ds41_api.server', '--backend', 'socket', '--socket', str(socket),
             '--tokenizer', str(Path(cfg['weights']) / 'tokenizer.json'), '--model', cfg['model_id'],
-            '--host', '127.0.0.1', '--port', str(cfg['port']),
+            '--host', host, '--port', str(cfg['port']),
             # s0ma change 91: as many requests reach the engine as it keeps live slots (it queues the rest itself)
             '--max-concurrent', str(live_slots(cfg)),
             '--max-probes', str(probes(cfg)),   # s0ma change 96
             '--max-queue', str(cfg['max_queue']), '--max-tokens-limit', str(cfg['max_tokens_limit'])]
+    if host not in ('127.0.0.1', 'localhost', '::1'):
+        argv.append('--allow-remote')
+    return argv
+
+
+def _url_host(host, for_probe=False):
+    if for_probe:
+        if host == '0.0.0.0':
+            host = '127.0.0.1'
+        elif host == '::':
+            host = '::1'
+    return f'[{host}]' if ':' in host and not host.startswith('[') else host
 
 
 def preflight(cfg):
@@ -910,7 +924,8 @@ def _win_read_pid(cfg):
 
 
 def wait_ready(cfg, pid=None):
-    url = f'http://127.0.0.1:{cfg["port"]}/health'
+    host = cfg.get('host', '127.0.0.1')
+    url = f'http://{_url_host(host, for_probe=True)}:{cfg["port"]}/health'
     for _ in range(1200):
         if IS_WIN:
             if pid is not None and not _win_pid_alive(pid):
@@ -921,7 +936,7 @@ def wait_ready(cfg, pid=None):
         try:
             with urllib.request.urlopen(url, timeout=2) as response:
                 if response.status == 200:
-                    print(f'Ready: http://127.0.0.1:{cfg["port"]}/v1  model {cfg["model_id"]}', flush=True)
+                    print(f'Ready: http://{_url_host(host)}:{cfg["port"]}/v1  model {cfg["model_id"]}', flush=True)
                     return
         except (OSError, TimeoutError, ValueError):
             pass
@@ -932,8 +947,16 @@ def wait_ready(cfg, pid=None):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action', choices=['start', 'stop', 'status', 'logs', 'command', 'preflight', 'serve', 'paths'])
+    p.add_argument('--host', default=None, help='API bind address (default from config, or 127.0.0.1; e.g. 0.0.0.0 or a LAN IP)')
+    p.add_argument('--port', type=int, default=None, help='API listen port (overrides config)')
     args = p.parse_args()
     cfg = configuration()
+    if args.host is not None:
+        cfg['host'] = args.host.strip() or '127.0.0.1'
+    if args.port is not None:
+        if not 1024 <= args.port <= 65535:
+            raise ValueError('port must be an unprivileged port number')
+        cfg['port'] = args.port
     if args.action == 'command':
         env = environment(cfg, render=False)
         sock = engine_socket(cfg)
@@ -956,9 +979,11 @@ def main():
             state = runtime_dir(cfg)
             state.mkdir(parents=True, exist_ok=True)
             log_path = state / 'serve.log'
+            serve_cmd = [sys.executable, str(Path(__file__).resolve()), 'serve',
+                         '--host', cfg['host'], '--port', str(cfg['port'])]
             with log_path.open('ab') as log_f:
                 proc = subprocess.Popen(
-                    [sys.executable, str(Path(__file__).resolve()), 'serve'],
+                    serve_cmd,
                     stdout=log_f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS,
                     close_fds=True,
@@ -977,7 +1002,8 @@ def main():
                             *mem_props,
                             '--property=KillMode=control-group', '--property=TimeoutStopSec=60',
                             f'--setenv=CUDA_HOME={cuda_home()}',
-                            '--', sys.executable, str(Path(__file__).resolve()), 'serve'], check=True)
+                            '--', sys.executable, str(Path(__file__).resolve()), 'serve',
+                            '--host', cfg['host'], '--port', str(cfg['port'])], check=True)
             wait_ready(cfg)
     elif args.action == 'serve':
         serve(cfg)
@@ -1005,14 +1031,15 @@ def main():
         alive = _win_pid_alive(pid)
         healthy = False
         if alive:
+            host = cfg.get('host', '127.0.0.1')
             try:
-                with urllib.request.urlopen(f'http://127.0.0.1:{cfg["port"]}/health', timeout=2) as r:
+                with urllib.request.urlopen(f'http://{_url_host(host, for_probe=True)}:{cfg["port"]}/health', timeout=2) as r:
                     healthy = r.status == 200
             except OSError:
                 pass
         if alive:
             print(f'running (PID {pid}), health={"ok" if healthy else "loading/unreachable"}, '
-                  f'url=http://127.0.0.1:{cfg["port"]}/v1')
+                  f'url=http://{_url_host(cfg.get("host", "127.0.0.1"))}:{cfg["port"]}/v1')
         else:
             print('stopped')
     else:

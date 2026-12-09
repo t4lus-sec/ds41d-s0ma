@@ -22,7 +22,7 @@ def is_sero_standalone(weights):
     index_path = weights / "model.safetensors.index.json"
     if not (weights / "exl3_moe_plan.json").is_file() or not index_path.is_file():
         return False
-    weight_map = json.loads(index_path.read_text()).get("weight_map", {})
+    weight_map = json.loads(index_path.read_text(encoding="utf-8")).get("weight_map", {})
     return any(k.endswith(".trellis") for k in weight_map)
 
 
@@ -33,7 +33,7 @@ def sero_inventory(weights, official_metadata):
     shards against MANIFEST.sha256 when present in the checkpoint directory.
     """
     official = {f["path"]: f for f in inventory(official_metadata)}
-    weight_map = json.loads((weights / "model.safetensors.index.json").read_text())["weight_map"]
+    weight_map = json.loads((weights / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
     native_shards = sorted({sh for k, sh in weight_map.items() if not k.endswith(EXL3_SUFFIXES)})
     if not native_shards:
         raise ValueError("No native safetensors shards found in standalone Sero index")
@@ -42,7 +42,7 @@ def sero_inventory(weights, official_metadata):
     meta_sha = "sero-standalone"
     if manifest_path.is_file():
         meta_sha = sha256(manifest_path)
-        for line in manifest_path.read_text().splitlines():
+        for line in manifest_path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -182,9 +182,11 @@ def atomic_write(path, text):
 
 
 def inventory(metadata):
-    if sha256(metadata) != METADATA_SHA256:
+    raw = Path(metadata).read_bytes()
+    if (hashlib.sha256(raw).hexdigest() != METADATA_SHA256
+            and hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest() != METADATA_SHA256):
         raise ValueError("Bundled public HF inventory has changed")
-    meta = json.loads(metadata.read_text())
+    meta = json.loads(raw.decode("utf-8"))
     if (meta["repo"], meta["revision"]) != (REPO, REVISION):
         raise ValueError("Unexpected HF inventory identity")
     files = [f for f in meta["files"] if f["path"].endswith(".safetensors")]

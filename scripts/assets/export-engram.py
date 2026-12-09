@@ -20,7 +20,7 @@ inf=a.inference_dir or (a.weights/"inference")
 sys.path.insert(0,str(inf))
 from engram import EngramLayout, build_compressed_token_map, compute_hash_multipliers
 from types import SimpleNamespace
-config=json.loads((inf/"config.json").read_text())
+config=json.loads((inf/"config.json").read_text(encoding="utf-8"))
 layout=EngramLayout.from_args(SimpleNamespace(**config))
 tokenizer=AutoTokenizer.from_pretrained(a.weights,local_files_only=True)
 cmap,size=build_compressed_token_map(tokenizer)

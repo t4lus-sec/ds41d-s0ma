@@ -128,7 +128,7 @@ def execute(args, weights, out, work):
         if version.split("+")[0] != required_pins[name]:
             raise ValueError(f"{name}=={required_pins[name]} required; found {version}. Install requirements-assets.txt")
     # Verify the official small inputs before executing checkpoint Python code.
-    expected = json.loads((HELPERS / "input-identities.json").read_text())
+    expected = json.loads((HELPERS / "input-identities.json").read_text(encoding="utf-8"))
     standalone_sero = integrity.is_sero_standalone(weights)
     inference_dir = weights / "inference"
     if standalone_sero:
@@ -138,9 +138,16 @@ def execute(args, weights, out, work):
             path = weights / relative
             if path.stat().st_size != identity["bytes"] or integrity.sha256(path) != identity["sha256"]:
                 raise ValueError(f"Wrong tokenizer file in standalone Sero checkpoint: {relative}")
-        cfg = json.loads((weights / "config.json").read_text())
-        if cfg.get("vocab_size") != 129280 or cfg.get("hidden_size") != 5120 or "eos_token_id" not in cfg:
-            raise ValueError("Unexpected config.json in standalone Sero checkpoint")
+        cfg = json.loads((weights / "config.json").read_text(encoding="utf-8"))
+        text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+        vocab_size = cfg.get("vocab_size", text_cfg.get("vocab_size"))
+        hidden_size = cfg.get("hidden_size", text_cfg.get("hidden_size"))
+        has_eos = "eos_token_id" in cfg or "eos_token_id" in text_cfg
+        if vocab_size != 129280 or hidden_size != 5120 or not has_eos:
+            raise ValueError(
+                f"Unexpected config.json in standalone Sero checkpoint "
+                f"(vocab_size={vocab_size}, hidden_size={hidden_size}, has_eos={has_eos})"
+            )
         inference_dir = ensure_official_inference(weights, out, expected, log)
         files, meta_sha = integrity.sero_inventory(weights, HELPERS / "hf-lfs.json")
         if args.skip_integrity:

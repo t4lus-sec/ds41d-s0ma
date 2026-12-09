@@ -1076,8 +1076,12 @@ public:
     if (c.expert_slots < 6 || c.expert_slots > (exl3 ? 12000 : 5000))
       throw std::invalid_argument("expert slots must be 6..5000 (6..12000 with --exl3-experts)");
     if (exl3) bxh.resize(36 * H * 2);
-    eos_id =
-        read_json(c.weights + "/config.json").at("eos_token_id").get<int>();
+    {
+      const auto cfg = read_json(c.weights + "/config.json");
+      eos_id = (cfg.contains("eos_token_id") ? cfg : cfg.at("text_config"))
+                   .at("eos_token_id")
+                   .get<int>();
+    }
     CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     for (auto &e : route_events) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     CK(cudaMemset(attn_counts.p, 0, attn_counts.bytes));   // s0ma change 152

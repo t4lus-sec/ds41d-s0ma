@@ -28,12 +28,12 @@ def prepare(weights, out, library=None, inference_dir=None):
         # This is a selected component identity, not a claim to have built or
         # hashed a binary. ds41d authenticates the actual library at startup.
         files["engram_library"] = dict(FROZEN_ENGRAM)
-    engram = json.loads(roles["engram_export"].read_text())
+    engram = json.loads(roles["engram_export"].read_text(encoding="utf-8"))
     for name, key in (("inference/engram.py", "official_engram"),
                       ("inference/config.json", "inference_config"), ("tokenizer.json", "tokenizer")):
         if engram["provenance"][name] != files[key]["sha256"]:
             raise ValueError(f"Stale Engram provenance: {name}")
-    rope = json.loads(roles["rope_metadata"].read_text())
+    rope = json.loads(roles["rope_metadata"].read_text(encoding="utf-8"))
     if (rope["source_sha256"] != files["official_model"]["sha256"]
             or rope["sha256"] != files["rope_export"]["sha256"]
             or rope["dtype"] != "F32"

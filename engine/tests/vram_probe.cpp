@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <cstring>
+#include <stdexcept>
 using namespace ds41e;
 #ifdef _WIN32
 static void checkpoint(const std::string &name){auto f=(void(*)(const char*))GetProcAddress(GetModuleHandleA(nullptr),"ds41_vram_checkpoint");if(f)f(name.c_str());}

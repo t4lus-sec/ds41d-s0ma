@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <stdexcept>
 int main(int argc, char **argv) {
   if (argc != 3) {
     std::cerr << "usage: vision_probe <weights dir> <manifest.json>\n";

@@ -80,7 +80,7 @@ __global__ void __launch_bounds__(Warps*32,1) parallel(const uint8_t* x,const ui
   #pragma unroll
   for(int c=0;c<Count;++c)carry[turn][lane*Count+c]=acc[c];
   if(turn==Warps-1){if constexpr(Native){if(g<M){if(t*2<Cols&&n0+t*2<N)y[g*N+n0+t*2]=__float2bfloat16_rn(acc[0]);if(t*2+1<Cols&&n0+t*2+1<N)y[g*N+n0+t*2+1]=__float2bfloat16_rn(acc[1]);}}
-   else for(int hr=0;hr<2;++hr)for(int cc=0;cc<2;++cc){int token=t*2+cc;if(n0+g+hr*8<N&&token<M)y[token*N+n0+g+hr*8]=__float2bfloat16_rn(acc[hr*2+cc]);}}
+   else{for(int hr=0;hr<2;++hr)for(int cc=0;cc<2;++cc){int token=t*2+cc;if(n0+g+hr*8<N&&token<M)y[token*N+n0+g+hr*8]=__float2bfloat16_rn(acc[hr*2+cc]);}}}
  }__syncthreads();}
 }
 // s0ma change 145: the native (block-scaled) FP8 projection for many rows at once, bit for bit what parallel<K,*,true>

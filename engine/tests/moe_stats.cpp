@@ -1,5 +1,6 @@
 #include "ds41/hotpath/moe_stats.hpp"
 #include <cassert>
+#include <stdexcept>
 int main() {
   ds41::Stats before{},after{};
   before.requests=100;before.hits=80;before.host_hits=15;before.nvme_misses=5;

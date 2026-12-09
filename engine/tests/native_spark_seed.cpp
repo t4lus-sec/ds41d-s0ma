@@ -5,6 +5,7 @@
 #include <cuda_runtime_api.h>
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
 using namespace ds41e;
 namespace {
 void ck(cudaError_t rc) {

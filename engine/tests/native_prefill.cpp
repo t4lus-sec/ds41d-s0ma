@@ -11,6 +11,7 @@
 #include <unistd.h>
 #endif
 #include <iostream>
+#include <stdexcept>
 using namespace ds41e;
 static void equal(const std::vector<float>& a,const std::vector<float>& b,const char* context) {
   size_t mismatch=0;for(size_t i=0;i<a.size()&&i<b.size();++i)mismatch+=std::memcmp(&a[i],&b[i],4)!=0;

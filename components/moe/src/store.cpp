@@ -1,5 +1,6 @@
 #include "ds41/store.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdlib>
 #include <string>

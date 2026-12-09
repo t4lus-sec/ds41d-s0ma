@@ -2,6 +2,7 @@
 #include "ds41/hotpath/gate.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iostream>

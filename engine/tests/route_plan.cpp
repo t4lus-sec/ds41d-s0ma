@@ -2,6 +2,7 @@
 #include <cassert>
 #include <random>
 #include <set>
+#include <stdexcept>
 int main() {
   using namespace ds41e::hotpath;
   std::mt19937 rng(41);

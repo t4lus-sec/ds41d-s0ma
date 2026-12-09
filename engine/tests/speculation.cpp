@@ -4,6 +4,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 using namespace ds41e;
 namespace {
 std::vector<float> row(const std::vector<int> &prefix) {

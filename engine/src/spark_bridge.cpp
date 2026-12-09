@@ -11,9 +11,11 @@
 #include <cuda_runtime_api.h>
 #include <cstdio>
 #include <istream>
+#include <limits>
 #include <ostream>
 #include <memory>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #ifdef _WIN32
 #include <process.h>

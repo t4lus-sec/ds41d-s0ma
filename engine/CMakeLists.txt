@@ -123,7 +123,9 @@ if(DS41_CUDA)
   # The policy sidecar is built from components/spark-policy into the component prefix. Its header must be the
   # frozen policy-v2 header.
   set(policy_root "${DS41_COMPONENT_DIR}")
-  file(SHA256 "${policy_root}/include/ds41/spark_policy.h" policy_header_sha)
+  file(READ "${policy_root}/include/ds41/spark_policy.h" _policy_header_text)
+  string(REPLACE "\r\n" "\n" _policy_header_text "${_policy_header_text}")
+  string(SHA256 policy_header_sha "${_policy_header_text}")
   if(NOT policy_header_sha STREQUAL "800275d3066460aab0f3f1a3122c40830e9cf2660b21e876370b811d00d7dadb")
    message(FATAL_ERROR "spark_policy.h differs from the policy-v2 freeze")
   endif()

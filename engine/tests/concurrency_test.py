@@ -271,7 +271,7 @@ with tempfile.TemporaryDirectory(prefix="ds41-conc-") as tmp:
         assert not st["probe"] and st["live_slot"] == 0, st
     finally:
         proc.terminate(); proc.wait(10)
-    os.environ["DS41_PROBE_GATHER_MS"] = "15"   # (a loaded test machine starts threads slowly)
+    os.environ["DS41_PROBE_GATHER_MS"] = "50" if sys.platform == "win32" else "15"   # (a loaded test machine / Windows 15.6ms timer starts threads slowly)
     proc, path = start(tmp, 2, delay=5, name="probe", probes=True)
     try:
         # alone (scratch): the same token and top-20 as the old path
@@ -287,7 +287,9 @@ with tempfile.TemporaryDirectory(prefix="ds41-conc-") as tmp:
             ts = []
             for i, (q, p) in enumerate(list(questions.items())[:n]):
                 ts.append(threading.Thread(target=request, args=(path, probe(f"t{n}{q}", p, seed=11 + i), out)))
-                ts[-1].start(); time.sleep(0.001 * (i % 3))
+                ts[-1].start()
+                if sys.platform != "win32":
+                    time.sleep(0.001 * (i % 3))
             for t in ts: t.join(60)
             for q in list(questions)[:n]:
                 ev = out[f"t{n}{q}"]
